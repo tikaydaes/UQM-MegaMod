@@ -212,7 +212,7 @@ jobs:
       - name: Install Arch Build Dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            git pkgconf lua52 libogg libpng libvorbis libgl sdl2 zlib glu libmikmod
+            git pkgconf lua lua52 libogg libpng libvorbis libgl sdl2 zlib glu libmikmod
 
       - uses: actions/checkout@v4
         with:
