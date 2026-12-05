@@ -689,37 +689,59 @@ mountBaseZip (uio_DirHandle *dirHandle, const char *mountPoint,
 	dirList = uio_getDirList (dirHandle, "", pattern, match_MATCH_REGEX);
 	if (dirList != NULL)
 	{
-		DWORD names_hash = 0;
+		int best_idx = -1;
 		int i;
 		
 		for (i = 0; i < dirList->numNames; i++)
 		{
-			names_hash = crc32b (dirList->names[i]);
-			if (name_hash == names_hash)
+			if (crc32b (dirList->names[i]) == name_hash)
+			{
+				best_idx = i;
 				break;
+			}
 		}
 
-		if (i == dirList->numNames)
+		/* Fall back to the newest compatible MegaMod base content pack
+		 * (e.g. mm-0.8.4-content.uqm from distro/AUR data packages) when the
+		 * exact version-matched pack isn't installed yet. */
+		if (best_idx < 0)
 		{
-			if (name_hash != names_hash)
+			for (i = 0; i < dirList->numNames; i++)
 			{
-				log_add (log_Warning, "Warning: Could not find '%s': %s.",
-						BASE_CONTENT_NAME, strerror (errno));
-
-				uio_DirList_free (dirList);
-				return;
+				const char *nm = dirList->names[i];
+				size_t len = strlen (nm);
+				if (len >= 12 && strncmp (nm, "mm-", 3) == 0
+						&& strcmp (nm + len - 12, "-content.uqm") == 0)
+				{
+					if (best_idx < 0 || strcmp (nm, dirList->names[best_idx]) > 0)
+						best_idx = i;
+				}
 			}
-			else
-				i--;
+		}
+
+		if (best_idx < 0)
+		{
+			log_add (log_Warning, "Warning: Could not find '%s': %s.",
+					BASE_CONTENT_NAME, strerror (errno));
+
+			uio_DirList_free (dirList);
+			return;
+		}
+
+		if (crc32b (dirList->names[best_idx]) != name_hash)
+		{
+			log_add (log_Info, "Using compatible base content pack '%s' "
+					"(preferred '%s').", dirList->names[best_idx],
+					BASE_CONTENT_NAME);
 		}
 
 		if (uio_mountDir (repository, mountPoint, uio_FSTYPE_ZIP,
-				dirHandle, dirList->names[i], "/", autoMount,
+				dirHandle, dirList->names[best_idx], "/", autoMount,
 				relativeFlags | uio_MOUNT_RDONLY,
 				relativeHandle) == NULL)
 		{
 			log_add (log_Warning, "Warning: Could not mount '%s': %s.",
-					dirList->names[i], strerror (errno));
+					dirList->names[best_idx], strerror (errno));
 		}
 	}
 	uio_DirList_free (dirList);
