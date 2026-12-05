@@ -209,14 +209,14 @@ jobs:
     container:
       image: archlinux:base-devel
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - name: Install Arch Build Dependencies
         run: |
           pacman -Syu --noconfirm --needed \
             git pkgconf lua52 libogg libpng libvorbis libgl sdl2 zlib glu libmikmod
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Build AUR Package from Current Checkout
         run: |
