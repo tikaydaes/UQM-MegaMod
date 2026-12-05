@@ -17,7 +17,9 @@ typedef struct
 	double cam_zoom;           /* Dynamic proximity zoom in SD pixels per OU */
 	double map_cx, map_cy;     /* Smoothed minimap center in OU */
 	double map_radius;         /* Smoothed minimap half-span in OU */
-	BOOLEAN full_map_open;     /* Toggled by M / KEY_MENU_TOGGLEMAP */
+	BOOLEAN full_map_open;     /* TRUE in Max tactical map state */
+	BOOLEAN map_hidden;        /* TRUE when map is cycled to Off */
+	int map_cycle_step;        /* M key 4-step cycle: 0=Mini, 1=Max, 2=Mini, 3=Off */
 	DWORD frame_tick;          /* For subtle thruster flicker & animations */
 } ORBITAL_VIEW_STATE;
 

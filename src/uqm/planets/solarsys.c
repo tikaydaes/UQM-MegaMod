@@ -3053,7 +3053,11 @@ Orbital_IP_frame (void)
 	if (action_edge)
 	{
 		if (OrbitalView.full_map_open)
+		{
 			OrbitalView.full_map_open = FALSE;
+			OrbitalView.map_hidden = FALSE;
+			OrbitalView.map_cycle_step = 0;
+		}
 
 		if (Orbital_CanEnterOrbit ())
 		{

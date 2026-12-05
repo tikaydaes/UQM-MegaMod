@@ -165,6 +165,8 @@ OrbitalView_Init (void)
 	OrbitalView.map_cy = 0.0;
 	OrbitalView.map_radius = ORBITAL_SYSTEM_RADIUS * 1.06;
 	OrbitalView.full_map_open = FALSE;
+	OrbitalView.map_hidden = FALSE;
+	OrbitalView.map_cycle_step = 0;
 	OrbitalView.frame_tick = 0;
 	hovered_body = ORBITAL_TARGET_NONE;
 	prev_mouse_left = FALSE;
@@ -174,7 +176,10 @@ OrbitalView_Init (void)
 void
 OrbitalView_ToggleFullMap (void)
 {
-	OrbitalView.full_map_open = (BOOLEAN)!OrbitalView.full_map_open;
+	/* M cycles: Mini (0) -> Max (1) -> Mini (2) -> Off (3) -> Mini (0) -> ... */
+	OrbitalView.map_cycle_step = (OrbitalView.map_cycle_step + 1) & 3;
+	OrbitalView.full_map_open = (BOOLEAN)(OrbitalView.map_cycle_step == 1);
+	OrbitalView.map_hidden = (BOOLEAN)(OrbitalView.map_cycle_step == 3);
 }
 
 void
@@ -1737,6 +1742,9 @@ drawMinimap (void)
 	double half, sc;
 	BYTE thin = 1; /* Crisp 1px anti-aliased hairline on tactical minimap */
 
+	if (OrbitalView.map_hidden)
+		return;
+
 	getMinimapRect (&r);
 	x0 = r.corner.x + 1;
 	y0 = r.corner.y + 1;
@@ -2246,7 +2254,7 @@ OrbitalView_HandleMouse (void)
 	getMinimapRect (&map_rect);
 
 	/* Compute hovered body for responsive visual feedback & clicking */
-	if (pointWithinRect (map_rect, pt))
+	if (!OrbitalView.map_hidden && pointWithinRect (map_rect, pt))
 	{
 		double wx, wy;
 		double pick_r = OrbitalView.map_radius * 0.14;
