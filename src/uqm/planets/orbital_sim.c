@@ -187,7 +187,7 @@ computeLagrangeNulls (void)
 static double
 shipHeadingSweepRate (const ORBITAL_SHIP *ship)
 {
-	return clampd (0.72 + ship->max_ang_accel * 0.28, 0.95, 8.5);
+	return clampd (0.95 + ship->max_ang_accel * 0.28, 1.25, 8.5);
 }
 
 void
@@ -611,6 +611,318 @@ computeAutopilotCommand (ORBITAL_SHIP *ship,
 		uy = 0.0;
 	}
 
+	/* Stage 0: Oberth Slingshot Gravity-Well Escape for low-thrust ships (e.g. 0/0).
+	 * When bound inside a non-target body's gravity well where local gravity
+	 * exceeds or rivals engine thrust, never stall trying to climb radially out —
+	 * instead burn prograde around the body (Oberth effect) to build orbital energy,
+	 * then time the slingshot ejection burn so the curved exit asymptote flings
+	 * the ship straight toward its destination! */
+	{
+		int well_idx = -1;
+		double best_g_ratio = 0.0;
+		double best_target_e = 0.0;
+
+		for (j = 0; j < OrbitalSys.num_bodies; ++j)
+		{
+			const ORBITAL_BODY *wb = &OrbitalSys.bodies[j];
+			double rdx, rdy, rd, r2, g_mag, g_ratio;
+			double rvx, rvy, v_rel, phi, spec_e, v_circ_w, target_e;
+
+			if (j == target_body_idx || wb->mu <= 1.0)
+				continue;
+
+			/* If targeting a moon/station orbiting body `j`, do NOT try to escape
+			 * the parent planet unless we are dangerously close to its crust! */
+			if (target_body_idx >= 1 && target_body_idx < OrbitalSys.num_bodies
+					&& OrbitalSys.bodies[target_body_idx].parent_index == j)
+			{
+				double pd_check = hypot (ship->x - wb->x, ship->y - wb->y);
+				if (pd_check > wb->orbit_max * 1.15)
+					continue;
+			}
+
+			rdx = ship->x - wb->x;
+			rdy = ship->y - wb->y;
+			rd = hypot (rdx, rdy);
+			if (rd < 1.0)
+				continue;
+
+			r2 = rd * rd + wb->softening * wb->softening;
+			g_mag = wb->mu * rd / (r2 * sqrt (r2));
+			g_ratio = g_mag / (ship->max_accel > 0.5 ? ship->max_accel : 0.5);
+
+			if (g_ratio < 0.72)
+				continue;
+
+			rvx = ship->vx - wb->vx;
+			rvy = ship->vy - wb->vy;
+			v_rel = hypot (rvx, rvy);
+			phi = wb->mu / sqrt (r2);
+			spec_e = 0.5 * v_rel * v_rel - phi;
+			v_circ_w = bodyCircularSpeed (wb, rd);
+
+			/* If we are already inside our target planet/moon's Hill sphere, let
+			 * target capture (Stage 0B) handle orbital insertion instead of letting
+			 * the distant Star hijack the ship right at periapsis! */
+			if (j == 0 && target_body_idx >= 1 && target_body_idx < OrbitalSys.num_bodies)
+			{
+				const ORBITAL_BODY *tb = &OrbitalSys.bodies[target_body_idx];
+				if (hypot (ship->x - tb->x, ship->y - tb->y) < tb->orbit_max * 10.0)
+					continue;
+			}
+
+			if (j == 0)
+			{
+				double aim_r = hypot (aim_x - wb->x, aim_y - wb->y);
+				double safe_r = wb->orbit_max * 1.25;
+				double safe_L = safe_r * bodyCircularSpeed (wb, safe_r) * 1.05;
+				double cur_L = fabs (rdx * rvy - rdy * rvx);
+				BOOLEAN diving_in = (BOOLEAN)((rdx * rvx + rdy * rvy) < -15.0 * rd && cur_L < safe_L);
+
+				/* Only engage solar spiral-slingshot when Star gravity actually
+				 * exceeds engine thrust (deep inner solar well) or diving into Star! */
+				if (!diving_in && g_ratio < 1.15)
+					continue;
+				if (!diving_in && aim_r <= rd * 1.12 && rd > safe_r)
+					continue;
+				if (aim_r < rd * 1.25)
+					aim_r = rd * 1.25;
+				target_e = -wb->mu / (rd + aim_r);
+				if (target_e > -0.05 * v_circ_w * v_circ_w)
+					target_e = -0.05 * v_circ_w * v_circ_w;
+				if (diving_in && spec_e >= target_e)
+					target_e = spec_e + 1.0;
+			}
+			else
+			{
+				if (rd > wb->orbit_max * 4.0)
+					continue;
+				/* Planet/moon well: build positive hyperbolic escape energy */
+				target_e = 0.22 * v_circ_w * v_circ_w;
+			}
+
+			if (spec_e < target_e && g_ratio > best_g_ratio)
+			{
+				best_g_ratio = g_ratio;
+				best_target_e = target_e;
+				well_idx = j;
+			}
+		}
+
+		if (well_idx >= 0)
+		{
+			const ORBITAL_BODY *wb = &OrbitalSys.bodies[well_idx];
+			double rdx = ship->x - wb->x;
+			double rdy = ship->y - wb->y;
+			double rd = hypot (rdx, rdy);
+			double rnx = rdx / (rd > 1.0 ? rd : 1.0);
+			double rny = rdy / (rd > 1.0 ? rd : 1.0);
+			double rvx = ship->vx - wb->vx;
+			double rvy = ship->vy - wb->vy;
+			double v_rel = hypot (rvx, rvy);
+			double r2 = rd * rd + wb->softening * wb->softening;
+			double phi = wb->mu / sqrt (r2);
+			double spec_e = 0.5 * v_rel * v_rel - phi;
+			double v_circ_w = bodyCircularSpeed (wb, rd);
+			double ang_mom = rdx * rvy - rdy * rvx;
+			double safe_r = (well_idx == 0) ? (wb->orbit_max * 1.25) : (wb->surf_radius + 42.0);
+			double safe_L = safe_r * bodyCircularSpeed (wb, safe_r) * 1.05;
+			double dir;
+			double tx, ty, px, py, burn_x, burn_y;
+			double desired_heading, max_slew, slew_err;
+			BOOLEAN fire_now = TRUE;
+
+			/* Preserve existing orbit direction if strong; otherwise pick
+			 * the tangential spin that flings most directly toward the destination. */
+			if (fabs (ang_mom) > safe_L * 0.45)
+				dir = (ang_mom >= 0.0) ? 1.0 : -1.0;
+			else
+				dir = ((-rny * ux + rnx * uy) >= 0.0) ? 1.0 : -1.0;
+
+			tx = -rny * dir;
+			ty = rnx * dir;
+
+			if (fabs (ang_mom) < safe_L)
+			{
+				burn_x = tx * 0.88 + rnx * 0.47;
+				burn_y = ty * 0.88 + rny * 0.47;
+				px = tx;
+				py = ty;
+			}
+			else if (v_rel > 14.0)
+			{
+				px = rvx / v_rel;
+				py = rvy / v_rel;
+				if (rd < safe_r)
+				{
+					burn_x = tx * 0.78 + rnx * 0.62;
+					burn_y = ty * 0.78 + rny * 0.62;
+				}
+				else
+				{
+					burn_x = px;
+					burn_y = py;
+				}
+			}
+			else
+			{
+				px = tx;
+				py = ty;
+				burn_x = tx;
+				burn_y = ty;
+			}
+
+			/* Near escape threshold around a planet/moon: predict the gravity-bent
+			 * slingshot exit asymptote and coast briefly around the far side if
+			 * needed so the final burn flings us right toward the target planet! */
+			if (well_idx >= 1
+					&& fabs (ang_mom) >= safe_L
+					&& spec_e >= -0.22 * v_circ_w * v_circ_w
+					&& spec_e < best_target_e * 0.65
+					&& rd >= safe_r
+					&& v_rel >= v_circ_w * 1.02)
+			{
+				double v_eff = (v_rel > v_circ_w) ? v_rel : v_circ_w;
+				double bend = atan2 (wb->mu / (rd * v_eff * v_eff + 1.0), 1.0) * 0.55;
+				double cb = cos (dir * bend);
+				double sb = sin (dir * bend);
+				double ex = px * cb - py * sb;
+				double ey = px * sb + py * cb;
+				double exit_dot = ex * ux + ey * uy;
+				double prog_dot = px * ux + py * uy;
+
+				if (exit_dot < 0.25 && prog_dot < 0.35)
+					fire_now = FALSE;
+			}
+
+			desired_heading = atan2 (burn_y, burn_x);
+			max_slew = shipHeadingSweepRate (ship) * dt;
+			slew_err = Orbital_WrapAngle (desired_heading - ship->target_heading);
+			ship->target_heading = Orbital_WrapAngle (
+					ship->target_heading + clampd (slew_err, -max_slew, max_slew));
+
+			if (fire_now)
+			{
+				align_err = fabs (Orbital_WrapAngle (desired_heading - ship->heading));
+				if (align_err < 1.05)
+					*out_throttle = cos (align_err);
+			}
+			return;
+		}
+	}
+
+	/* Stage 0B: Low-Thrust Oberth Orbital Capture & Smooth Circularization.
+	 * When an ultra-low-thrust ship (e.g. 0/0) arrives at its target planet/moon:
+	 * 1. If hyperbolic (spec_e > 0) within orbit_max * 2.8: burn pure retrograde
+	 *    (Oberth capture) until bound.
+	 * 2. Inside r_orb * 2.2: protect periapsis angular momentum, shed excess speed
+	 *    retrograde if > 1.24 * v_circ_loc, else follow a single smooth circularization
+	 *    vector field until Orbit Lock engages! */
+	if (target_body_idx >= 1 && target_body_idx < OrbitalSys.num_bodies)
+	{
+		const ORBITAL_BODY *tb = &OrbitalSys.bodies[target_body_idx];
+		double rdx = ship->x - tb->x;
+		double rdy = ship->y - tb->y;
+		double rd = hypot (rdx, rdy);
+		double r_orb = tb->orbit_radius;
+		double r2 = rd * rd + tb->softening * tb->softening;
+		double g_orb = tb->mu * r_orb
+				/ ((r_orb * r_orb + tb->softening * tb->softening)
+						* sqrt (r_orb * r_orb + tb->softening * tb->softening));
+
+		double cap_r = r_orb * 2.2;
+		double max_r = tb->orbit_max * 2.8;
+
+		if (rd > 1.0 && rd < max_r
+				&& g_orb > ship->max_accel * 3.5)
+		{
+			double rnx = rdx / rd;
+			double rny = rdy / rd;
+			double rvx = ship->vx - tb->vx;
+			double rvy = ship->vy - tb->vy;
+			double v_rel = hypot (rvx, rvy);
+			double v_circ_t = bodyCircularSpeed (tb, r_orb);
+			double v_circ_loc = bodyCircularSpeed (tb, rd);
+			double phi_now = tb->mu / sqrt (r2);
+			double spec_e = 0.5 * v_rel * v_rel - phi_now;
+			double ang_mom = rdx * rvy - rdy * rvx;
+			double dir = (ang_mom >= 0.0) ? 1.0 : -1.0;
+			double tx = -rny * dir;
+			double ty = rnx * dir;
+			double target_L = r_orb * v_circ_t;
+			double v_rad = rvx * rnx + rvy * rny;
+			double burn_x = 0.0, burn_y = 0.0;
+			double throttle_scale = 1.0;
+			double desired_heading, max_slew, slew_err;
+			double gx_ext = 0.0, gy_ext = 0.0;
+
+			if (rd > cap_r && spec_e <= 0.0)
+				goto after_stage0b;
+
+			/* External gravity from other bodies (e.g. parent planet when capturing a Moon) */
+			{
+				double gx_all = 0.0, gy_all = 0.0, g_tb, g_em, g_cap;
+				Orbital_ComputeGravity (ship->x, ship->y, &gx_all, &gy_all);
+				g_tb = tb->mu * rd / (r2 * sqrt (r2));
+				gx_ext = gx_all - (-rnx * g_tb);
+				gy_ext = gy_all - (-rny * g_tb);
+				g_em = hypot (gx_ext, gy_ext);
+				g_cap = ship->max_accel * 0.55;
+				if (g_em > g_cap && g_em > 1e-4)
+				{
+					gx_ext = gx_ext * g_cap / g_em;
+					gy_ext = gy_ext * g_cap / g_em;
+				}
+			}
+
+			if (fabs (ang_mom) < target_L * 0.72 && rd < cap_r && v_rad < -8.0)
+			{
+				burn_x = tx * 0.85 + rnx * 0.52;
+				burn_y = ty * 0.85 + rny * 0.52;
+			}
+			else if ((spec_e > 0.0 || v_rel > v_circ_loc * 1.24) && v_rel > 8.0)
+			{
+				burn_x = -rvx / v_rel;
+				burn_y = -rvy / v_rel;
+				if (rd < r_orb * 0.96)
+				{
+					burn_x += rnx * 0.35;
+					burn_y += rny * 0.35;
+				}
+			}
+			else
+			{
+				double radial_nudge = clampd ((r_orb - rd) * 0.75, -v_circ_t * 0.32, v_circ_t * 0.32);
+				double dvx = (tx * v_circ_loc + rnx * radial_nudge) - rvx;
+				double dvy = (ty * v_circ_loc + rny * radial_nudge) - rvy;
+				double ax_des = dvx * 1.8 - gx_ext;
+				double ay_des = dvy * 1.8 - gy_ext;
+				double am = hypot (ax_des, ay_des);
+				if (am > 1.2)
+				{
+					burn_x = ax_des / am;
+					burn_y = ay_des / am;
+					throttle_scale = clampd (am / (ship->max_accel * 0.95), 0.15, 1.0);
+				}
+			}
+
+			if (hypot (burn_x, burn_y) > 1e-4)
+			{
+				desired_heading = atan2 (burn_y, burn_x);
+				max_slew = shipHeadingSweepRate (ship) * dt;
+				slew_err = Orbital_WrapAngle (desired_heading - ship->target_heading);
+				ship->target_heading = Orbital_WrapAngle (
+						ship->target_heading + clampd (slew_err, -max_slew, max_slew));
+
+				align_err = fabs (Orbital_WrapAngle (desired_heading - ship->heading));
+				if (align_err < 1.20)
+					*out_throttle = cos (align_err) * throttle_scale;
+			}
+			return;
+		}
+	}
+after_stage0b:
+
 	/* Stage A: Multi-body corridor obstacle avoidance (up to 2 passes so dodging
 	 * one planet/star doesn't steer straight into another body). */
 	for (iter = 0; iter < 2 && dist >= 1.0; ++iter)
@@ -721,7 +1033,8 @@ computeAutopilotCommand (ORBITAL_SHIP *ship,
 		{
 			const ORBITAL_BODY *tb = &OrbitalSys.bodies[target_body_idx];
 			double bd = hypot (ship->x - tb->x, ship->y - tb->y);
-			if (bd > tb->orbit_radius * 1.40 && bd < tb->orbit_radius * 4.5 && tb->mu > 1.0)
+			double max_infall_r = (ship->max_accel < 20.0) ? (tb->orbit_radius * 7.5) : (tb->orbit_radius * 4.5);
+			if (bd > tb->orbit_radius * 1.40 && bd < max_infall_r && tb->mu > 1.0)
 			{
 				double s2 = tb->softening * tb->softening;
 				double phi_orb = tb->mu / sqrt (tb->orbit_radius * tb->orbit_radius + s2);
@@ -734,7 +1047,9 @@ computeAutopilotCommand (ORBITAL_SHIP *ship,
 					if (dv2_excess > 0.0)
 					{
 						double v2_allow = v_max_approach * v_max_approach - dv2_excess;
-						double v_crawl = clampd (v_circ_t * 0.50, 35.0, 70.0);
+						double v_crawl = (ship->max_accel < 20.0)
+								? clampd (v_circ_t * 0.25, 22.0, 40.0)
+								: clampd (v_circ_t * 0.50, 35.0, 70.0);
 						v_max_approach = (v2_allow > v_crawl * v_crawl)
 								? sqrt (v2_allow)
 								: v_crawl;
