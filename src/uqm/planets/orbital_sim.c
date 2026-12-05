@@ -3591,7 +3591,7 @@ Orbital_ResetSavedState (void)
 {
 	OrbitalSys.saved_valid = FALSE;
 	OrbitalSys.saved_star = NULL;
-	OrbitalSys.exit_orbit_and_cycle = FALSE;
+	OrbitalSys.exit_orbit_and_cycle = 0;
 }
 
 void

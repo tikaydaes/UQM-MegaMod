@@ -238,7 +238,7 @@ typedef struct
 	STAR_DESC *saved_star;
 	ORBITAL_SHIP saved_flagship;
 	int saved_selected_target;
-	BOOLEAN exit_orbit_and_cycle; /* Set when Tab pressed inside Planet Scan/Orbit menu */
+	int exit_orbit_and_cycle; /* +1/-1 when Tab/Shift+Tab pressed in Planet Scan/Orbit menu */
 
 	/* Newtonian physics slots for alien IP groups */
 	ORBITAL_NPC_SLOT npcs[ORBITAL_MAX_NPCS];

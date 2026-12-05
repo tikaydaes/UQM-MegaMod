@@ -649,12 +649,14 @@ DoPlanetOrbit (MENU_STATE *pMS)
 			|| GLOBAL_SIS (CrewEnlisted) == (COUNT)~0)
 		return FALSE;
 
-	/* Pressing Tab in Orbit/Scan menu exits orbit back to interplanetary flight
-	 * and cycles directly to the next planet/moon target! */
+	/* Pressing Tab / Shift+Tab in Orbit/Scan menu exits orbit back to interplanetary
+	 * flight and cycles directly to the next or previous planet/moon target! */
 	if (optOrbitalMechanics
-			&& (OrbitalSys.exit_orbit_and_cycle || PulsedInputState.menu[KEY_MENU_NEXT]))
+			&& (OrbitalSys.exit_orbit_and_cycle != 0 || PulsedInputState.menu[KEY_MENU_NEXT]))
 	{
-		OrbitalSys.exit_orbit_and_cycle = TRUE;
+		if (OrbitalSys.exit_orbit_and_cycle == 0)
+			OrbitalSys.exit_orbit_and_cycle =
+					((SDL_GetModState () & KMOD_SHIFT) != 0) ? -1 : 1;
 		SetFlashRect (NULL, FALSE);
 		return FALSE;
 	}

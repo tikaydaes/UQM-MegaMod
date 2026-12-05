@@ -3023,7 +3023,11 @@ Orbital_IP_frame (void)
 		OrbitalView_ToggleFullMap ();
 
 	if (next_edge)
-		Orbital_CycleTarget (1);
+	{
+		BOOLEAN shift_held = (kb && (kb[SDL_SCANCODE_LSHIFT] || kb[SDL_SCANCODE_RSHIFT]))
+				|| ((SDL_GetModState () & KMOD_SHIFT) != 0);
+		Orbital_CycleTarget (shift_held ? -1 : 1);
+	}
 
 	/* Mouse targeting on PiP minimap, full tactical map, or main viewport */
 	OrbitalView_HandleMouse ();
@@ -3418,10 +3422,11 @@ EnterPlanetOrbit (void)
 			Orbital_InitSystem (TRUE);
 			GenerateOrbitalBodyTextures ();
 			OrbitalView_Init ();
-			if (OrbitalSys.exit_orbit_and_cycle)
+			if (OrbitalSys.exit_orbit_and_cycle != 0)
 			{
-				OrbitalSys.exit_orbit_and_cycle = FALSE;
-				Orbital_CycleTarget (1);
+				int dir = OrbitalSys.exit_orbit_and_cycle;
+				OrbitalSys.exit_orbit_and_cycle = 0;
+				Orbital_CycleTarget (dir);
 			}
 			ResetSolarSys ();
 			RepairSISBorder ();

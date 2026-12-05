@@ -1425,7 +1425,8 @@ DoScan (MENU_STATE *pMS)
 
 	if (optOrbitalMechanics && PulsedInputState.menu[KEY_MENU_NEXT])
 	{
-		OrbitalSys.exit_orbit_and_cycle = TRUE;
+		OrbitalSys.exit_orbit_and_cycle =
+				((SDL_GetModState () & KMOD_SHIFT) != 0) ? -1 : 1;
 		return FALSE;
 	}
 
