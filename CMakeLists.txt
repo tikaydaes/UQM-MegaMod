@@ -446,6 +446,11 @@ if (ANDROID)
 	list (APPEND UQM_LINK_LIBRARIES log)
 endif ()
 
+if (APPLE)
+	find_library (COCOA_FRAMEWORK Cocoa REQUIRED)
+	list (APPEND UQM_LINK_LIBRARIES ${COCOA_FRAMEWORK} objc)
+endif ()
+
 target_link_directories (UrQuanMasters PRIVATE
 		${SDL2_LIBRARY_DIRS}
 		${PNG_LIBRARY_DIRS}

@@ -63,7 +63,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             arch: arm64
           - os: macos-15-intel
             arch: x86_64
@@ -72,9 +72,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install macOS Dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew update
-          brew install cmake ninja pkg-config sdl2 libpng libogg libvorbis dylibbundler
+          PKGS="ninja sdl2 libpng libogg libvorbis dylibbundler"
+          command -v cmake >/dev/null 2>&1 || PKGS="cmake $PKGS"
+          command -v pkg-config >/dev/null 2>&1 || PKGS="pkg-config $PKGS"
+          brew install $PKGS
 
       - name: Build macOS Release Binary
         run: |
@@ -216,12 +221,14 @@ jobs:
       - name: Build AUR Package from Current Checkout
         run: |
           useradd -m builder
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          git clone --bare "${GITHUB_WORKSPACE}" /home/builder/repo.git
           mkdir -p /home/builder/aur-build
           cp packaging/aur/PKGBUILD packaging/aur/.SRCINFO packaging/aur/uqm-config.state \
              packaging/aur/uqm-megamod packaging/aur/uqm-megamod.desktop \
              packaging/aur/fix_userdir_location.diff /home/builder/aur-build/
-          sed -i "s|git+https://github.com/tikaydaes/UQM-MegaMod.git|git+file://${GITHUB_WORKSPACE}|" /home/builder/aur-build/PKGBUILD
-          chown -R builder:builder /home/builder/aur-build "${GITHUB_WORKSPACE}"
+          sed -i "s|git+https://github.com/tikaydaes/UQM-MegaMod.git|git+file:///home/builder/repo.git|" /home/builder/aur-build/PKGBUILD
+          chown -R builder:builder /home/builder/aur-build /home/builder/repo.git
           su - builder -c "cd /home/builder/aur-build && makepkg -f --nodeps --skipinteg"
           mkdir -p dist-aur
           cp /home/builder/aur-build/*.pkg.tar.zst dist-aur/

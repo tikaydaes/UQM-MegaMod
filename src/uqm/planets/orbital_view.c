@@ -295,6 +295,100 @@ drawViewportLine (double ax, double ay, double bx, double by, BYTE thickness)
 			0, 0, SIS_SCREEN_WIDTH - 1, SIS_SCREEN_HEIGHT - 1, thickness);
 }
 
+/* Liang-Barsky clipped, integer-indexed dashed segment drawer:
+ * - Zero DCQ commands emitted for off-screen segments (preserves dot phase O(1)).
+ * - Uses integer dash counter k so floating-point precision can NEVER infinite-loop.
+ * - Enforces hard per-frame max_dots budget so UQM's 16,383-entry DCQ can never overflow. */
+static void
+drawClippedDashedSegment (double ax, double ay, double bx, double by,
+		int x0, int y0, int x1, int y1, BYTE thickness,
+		double dot_step, double dash_len,
+		double *io_accum, int *io_dots_drawn, int max_dots)
+{
+	double dx = bx - ax;
+	double dy = by - ay;
+	double seg_len = hypot (dx, dy);
+	double t0 = 0.0, t1 = 1.0;
+	double p[4], q[4];
+	int edge;
+
+	if (seg_len < 0.5 || dot_step < 1.0 || dash_len <= 0.1)
+		return;
+
+	p[0] = -dx; q[0] = ax - (double)x0;
+	p[1] =  dx; q[1] = (double)x1 - ax;
+	p[2] = -dy; q[2] = ay - (double)y0;
+	p[3] =  dy; q[3] = (double)y1 - ay;
+
+	for (edge = 0; edge < 4; ++edge)
+	{
+		if (fabs (p[edge]) < 1e-9)
+		{
+			if (q[edge] < 0.0)
+			{
+				*io_accum = fmod (*io_accum + seg_len, dot_step);
+				return;
+			}
+		}
+		else
+		{
+			double t = q[edge] / p[edge];
+			if (p[edge] < 0.0)
+			{
+				if (t > t1)
+				{
+					*io_accum = fmod (*io_accum + seg_len, dot_step);
+					return;
+				}
+				if (t > t0) t0 = t;
+			}
+			else
+			{
+				if (t < t0)
+				{
+					*io_accum = fmod (*io_accum + seg_len, dot_step);
+					return;
+				}
+				if (t < t1) t1 = t;
+			}
+		}
+	}
+
+	if (t0 < t1 && *io_dots_drawn < max_dots)
+	{
+		double ux = dx / seg_len;
+		double uy = dy / seg_len;
+		double s_start = *io_accum + t0 * seg_len;
+		double s_end = *io_accum + t1 * seg_len;
+		long k_first = (long)floor (s_start / dot_step);
+		long k_last = (long)floor (s_end / dot_step);
+		long k;
+
+		if (k_last - k_first > (long)(max_dots - *io_dots_drawn + 2))
+			k_last = k_first + (long)(max_dots - *io_dots_drawn + 2);
+
+		for (k = k_first; k <= k_last && *io_dots_drawn < max_dots; ++k)
+		{
+			double d0 = (double)k * dot_step;
+			double d1 = d0 + dash_len;
+			if (d0 < s_start) d0 = s_start;
+			if (d1 > s_end) d1 = s_end;
+			if (d1 > d0 + 0.1)
+			{
+				double p0 = d0 - *io_accum;
+				double p1 = d1 - *io_accum;
+				drawClippedLine (
+						ax + ux * p0, ay + uy * p0,
+						ax + ux * p1, ay + uy * p1,
+						x0, y0, x1, y1, thickness);
+				(*io_dots_drawn)++;
+			}
+		}
+	}
+
+	*io_accum = fmod (*io_accum + seg_len, dot_step);
+}
+
 static void
 drawClippedCircle (double cx, double cy, double r,
 		int x0, int y0, int x1, int y1, BOOLEAN dashed, BYTE thickness)
@@ -887,7 +981,8 @@ drawWorldBodies (void)
 		drawViewportLine (lx + d, ly, lx, ly + d, thin);
 		drawViewportLine (lx, ly + d, lx - d, ly, thin);
 		drawViewportLine (lx - d, ly, lx, ly - d, thin);
-		drawClippedCircle ((double)lx, (double)ly, 95.0 * scale * 0.45,
+		drawClippedCircle ((double)lx, (double)ly,
+				ORBITAL_LAGRANGE_SNAP_RADIUS * scale,
 				0, 0, w, h, TRUE, thin);
 		drawSmallText (lx, ly + d + RES_SCALE (8),
 				is_llocked ? "L1 LOCKED" : "L1 NULL",
@@ -1140,6 +1235,93 @@ drawTrajectoryAndGuideline (void)
 			drawViewportLine ((double)px, (double)py, (double)nx, (double)ny, traj_w);
 			px = nx;
 			py = ny;
+		}
+	}
+
+	/* 2. Full cross-space dotted AI autopilot trajectory drawn OVER the projected line
+	 * (all the way to insertion, including 1-hop or 2-hop MGA slingshot bends BEFORE
+	 * the flyby bodies even arrive!) */
+	if (fs->mode == ORBITAL_MODE_AUTOPILOT
+			&& OrbitalSys.plan.valid
+			&& OrbitalSys.plan.num_pts > 1)
+	{
+		const ORBITAL_FLIGHT_PLAN *pl = &OrbitalSys.plan;
+		double dot_step = (double)RES_SCALE (6);
+		double dash_len = (double)RES_SCALE (1) * 2.4;
+		double accum = 0.0;
+		double prev_sx = (double)sx, prev_sy = (double)sy;
+		int dots_drawn = 0;
+		int hk;
+
+		for (i = 1; i < pl->num_pts; ++i)
+		{
+			int nx, ny;
+			Color dot_col = BUILD_COLOR_RGBA (0x68, 0xFF, 0xD4, 0xFF);
+
+			/* Skip waypoints already behind the flagship along the locked-in trajectory */
+			if (pl->pts[i].t <= pl->elapsed_sec)
+				continue;
+
+			OrbitalView_WorldToScreen (pl->pts[i].x, pl->pts[i].y, &nx, &ny);
+
+			if (pl->active_hop <= 0 && pl->num_hops >= 1 && !pl->hops[0].passed
+					&& pl->pts[i].t <= pl->hops[0].eta)
+				dot_col = BUILD_COLOR_RGBA (0xFF, 0xD0, 0x48, 0xFF);
+			else if (pl->active_hop <= 1 && pl->num_hops >= 2 && !pl->hops[1].passed
+					&& pl->pts[i].t <= pl->hops[1].eta)
+				dot_col = BUILD_COLOR_RGBA (0xFF, 0x98, 0x38, 0xFF);
+			SetContextForeGroundColor (dot_col);
+
+			drawClippedDashedSegment (prev_sx, prev_sy, (double)nx, (double)ny,
+					0, 0, SIS_SCREEN_WIDTH - 1, SIS_SCREEN_HEIGHT - 1,
+					traj_w, dot_step, dash_len, &accum, &dots_drawn, 360);
+			prev_sx = (double)nx;
+			prev_sy = (double)ny;
+		}
+
+		/* Slingshot periapsis diamond markers (where each slingshot happens before body arrives) */
+		for (hk = pl->active_hop; hk < pl->num_hops; ++hk)
+		{
+			if (!pl->hops[hk].passed && pl->hops[hk].eta > 0.2)
+			{
+				int mx, my;
+				double r_dm = (double)RES_SCALE (5);
+				Color mcol = (hk == 0)
+						? BUILD_COLOR_RGBA (0xFF, 0xD0, 0x48, 0xFF)
+						: BUILD_COLOR_RGBA (0xFF, 0x98, 0x38, 0xFF);
+				OrbitalView_WorldToScreen (pl->hops[hk].x, pl->hops[hk].y, &mx, &my);
+				if (mx >= -40 && mx <= SIS_SCREEN_WIDTH + 40
+						&& my >= -40 && my <= SIS_SCREEN_HEIGHT + 40)
+				{
+					const char *tag = (pl->num_hops > 1)
+							? ((hk == 0) ? "SLING 1" : "SLING 2")
+							: "SLINGSHOT";
+					SetContextForeGroundColor (mcol);
+					drawViewportLine (mx, my - r_dm, mx + r_dm, my, thin);
+					drawViewportLine (mx + r_dm, my, mx, my + r_dm, thin);
+					drawViewportLine (mx, my + r_dm, mx - r_dm, my, thin);
+					drawViewportLine (mx - r_dm, my, mx, my - r_dm, thin);
+					drawSmallText (mx, my - RES_SCALE (7), tag, mcol, ALIGN_CENTER);
+				}
+			}
+		}
+
+		/* Predicted orbital insertion intercept marker at target's future position */
+		if (pl->target_body >= 1 && pl->target_body < OrbitalSys.num_bodies)
+		{
+			const ORBITAL_BODY *tb = &OrbitalSys.bodies[pl->target_body];
+			int ix, iy;
+			double ir = tb->orbit_radius * OrbitalView_PixelsPerOU ();
+			OrbitalView_WorldToScreen (pl->intercept_x, pl->intercept_y, &ix, &iy);
+			if (ix >= -120 && ix <= SIS_SCREEN_WIDTH + 120
+					&& iy >= -120 && iy <= SIS_SCREEN_HEIGHT + 120)
+			{
+				if (ir < (double)RES_SCALE (4))
+					ir = (double)RES_SCALE (4);
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x68, 0xFF, 0xD4, 0xFF));
+				drawClippedCircle ((double)ix, (double)iy, ir,
+						0, 0, SIS_SCREEN_WIDTH - 1, SIS_SCREEN_HEIGHT - 1, TRUE, thin);
+			}
 		}
 	}
 
@@ -1724,6 +1906,65 @@ drawMinimap (void)
 			}
 		}
 
+		/* Full planned cross-space AI dotted trajectory drawn OVER the projected line on minimap */
+		if (OrbitalSys.flagship.mode == ORBITAL_MODE_AUTOPILOT
+				&& OrbitalSys.plan.valid
+				&& OrbitalSys.plan.num_pts > 1)
+		{
+			const ORBITAL_FLIGHT_PLAN *pl = &OrbitalSys.plan;
+			double dot_step = (double)RES_SCALE (1) * 3.8;
+			double dash_len = (double)RES_SCALE (1) * 1.6;
+			double accum = 0.0;
+			double prev_mx = (double)fx, prev_my = (double)fy;
+			int dots_drawn = 0;
+			int hk;
+
+			for (i = 1; i < pl->num_pts; ++i)
+			{
+				int nx, ny;
+				Color dcol = BUILD_COLOR_RGBA (0x68, 0xFF, 0xD4, 0xFF);
+
+				if (pl->pts[i].t <= pl->elapsed_sec)
+					continue;
+
+				mapWorldToMinimap (&r, pl->pts[i].x, pl->pts[i].y, &nx, &ny);
+
+				if (pl->active_hop <= 0 && pl->num_hops >= 1 && !pl->hops[0].passed
+						&& pl->pts[i].t <= pl->hops[0].eta)
+					dcol = BUILD_COLOR_RGBA (0xFF, 0xD0, 0x48, 0xFF);
+				else if (pl->active_hop <= 1 && pl->num_hops >= 2 && !pl->hops[1].passed
+						&& pl->pts[i].t <= pl->hops[1].eta)
+					dcol = BUILD_COLOR_RGBA (0xFF, 0x98, 0x38, 0xFF);
+				SetContextForeGroundColor (dcol);
+
+				drawClippedDashedSegment (prev_mx, prev_my, (double)nx, (double)ny,
+						x0, y0, x1, y1, thin, dot_step, dash_len, &accum, &dots_drawn, 220);
+				prev_mx = (double)nx;
+				prev_my = (double)ny;
+			}
+
+			for (hk = pl->active_hop; hk < pl->num_hops; ++hk)
+			{
+				if (!pl->hops[hk].passed && pl->hops[hk].eta > 0.2)
+				{
+					int smx, smy;
+					mapWorldToMinimap (&r, pl->hops[hk].x, pl->hops[hk].y, &smx, &smy);
+					SetContextForeGroundColor ((hk == 0)
+							? BUILD_COLOR_RGBA (0xFF, 0xD0, 0x48, 0xFF)
+							: BUILD_COLOR_RGBA (0xFF, 0x98, 0x38, 0xFF));
+					drawClippedDisc ((double)smx, (double)smy, (double)RES_SCALE (2), x0, y0, x1, y1);
+				}
+			}
+			if (pl->target_body >= 1 && pl->target_body < OrbitalSys.num_bodies)
+			{
+				int imx, imy;
+				mapWorldToMinimap (&r, pl->intercept_x, pl->intercept_y, &imx, &imy);
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x68, 0xFF, 0xD4, 0xFF));
+				drawClippedCircle ((double)imx, (double)imy, (double)RES_SCALE (3),
+						x0, y0, x1, y1, FALSE, thin);
+			}
+		}
+
 		if (fx >= x0 && fx <= x1 && fy >= y0 && fy <= y1)
 		{
 			SetContextForeGroundColor (WHITE_COLOR);
@@ -1846,6 +2087,45 @@ drawHud (void)
 			by -= line_h;
 		}
 
+		else if (fs->mode == ORBITAL_MODE_AUTOPILOT && OrbitalSys.plan.valid)
+		{
+			const ORBITAL_FLIGHT_PLAN *pl = &OrbitalSys.plan;
+			const char *tgt_name = (pl->target_body == ORBITAL_TARGET_RIM)
+					? "SYSTEM RIM"
+					: ((pl->target_body >= 1 && pl->target_body < OrbitalSys.num_bodies)
+						? OrbitalSys.bodies[pl->target_body].label
+						: "TARGET");
+			double rem_eta = pl->eta_sec - pl->elapsed_sec;
+			if (rem_eta < 0.0)
+				rem_eta = 0.0;
+			if (pl->num_hops >= 2 && pl->active_hop == 0
+					&& pl->hops[0].body_idx >= 0 && pl->hops[0].body_idx < OrbitalSys.num_bodies
+					&& pl->hops[1].body_idx >= 0 && pl->hops[1].body_idx < OrbitalSys.num_bodies)
+			{
+				snprintf (buf, sizeof (buf), "AP -> %s [MGA: %s -> %s] ETA %.0fs",
+						tgt_name,
+						OrbitalSys.bodies[pl->hops[0].body_idx].label,
+						OrbitalSys.bodies[pl->hops[1].body_idx].label,
+						rem_eta);
+				drawSmallText (SIS_SCREEN_WIDTH >> 1, by, buf,
+						BUILD_COLOR_RGBA (0xFF, 0xD0, 0x48, 0xFF), ALIGN_CENTER);
+			}
+			else if (pl->slingshot_body >= 0 && pl->slingshot_body < OrbitalSys.num_bodies
+					&& !pl->slingshot_passed)
+			{
+				snprintf (buf, sizeof (buf), "AP -> %s [SLINGSHOT: %s] ETA %.0fs",
+						tgt_name, OrbitalSys.bodies[pl->slingshot_body].label, rem_eta);
+				drawSmallText (SIS_SCREEN_WIDTH >> 1, by, buf,
+						BUILD_COLOR_RGBA (0xFF, 0xD4, 0x60, 0xFF), ALIGN_CENTER);
+			}
+			else
+			{
+				snprintf (buf, sizeof (buf), "AP -> %s  ETA %.0fs", tgt_name, rem_eta);
+				drawSmallText (SIS_SCREEN_WIDTH >> 1, by, buf,
+						BUILD_COLOR_RGBA (0x68, 0xFF, 0xD4, 0xFF), ALIGN_CENTER);
+			}
+			by -= line_h;
+		}
 		else if (fs->mode == ORBITAL_MODE_MANUAL
 				&& fs->assist_body >= 1
 				&& fs->assist_body < OrbitalSys.num_bodies)

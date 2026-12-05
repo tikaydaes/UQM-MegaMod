@@ -22,7 +22,10 @@ extern "C" {
 /* Maximum bodies: 1 star + 16 planets + (16 * 4 moons) = 81 */
 #define ORBITAL_MAX_BODIES (1 + MAX_PLANETS + (MAX_PLANETS * MAX_MOONS))
 #define ORBITAL_MAX_PREDICT_PTS 180
+#define ORBITAL_MAX_PLAN_PTS 256
+#define ORBITAL_MAX_PLAN_HOPS 2
 #define ORBITAL_MAX_LAGRANGE_PTS 48
+#define ORBITAL_LAGRANGE_SNAP_RADIUS 45.0 /* Tight L1 capture radius matching visual ring (OU) */
 #define ORBITAL_MAX_NPCS 64
 
 /* Expansive solar-system scale multiplier over legacy UQM's 4096-unit map.
@@ -94,6 +97,7 @@ typedef struct
 typedef struct
 {
 	double x, y;
+	double vx, vy;          /* Co-orbital velocity of the L1 point (OU/s) */
 	int body_a;             /* Usually star or planet */
 	int body_b;             /* Usually planet or moon */
 } ORBITAL_LAGRANGE_PT;
@@ -123,6 +127,7 @@ typedef struct
 	int orbit_lock_body;    /* Body index when in Orbit Lock, else -1 */
 	int orbit_dir;          /* +1 or -1 orbital circulation direction */
 	int lagrange_lock_idx;  /* Index into lagrange[] when in LAGRANGE_LOCK, else -1 */
+	double lagrange_cooldown; /* Brief cooldown after breaking out of L1 lock (sec) */
 	int autopilot_target;   /* Body index, ORBITAL_TARGET_RIM, or ORBITAL_TARGET_NONE */
 
 	/* Hands-off approach orbit-insertion assist (triggers after 3s idle + 3 flashes) */
@@ -147,6 +152,52 @@ typedef struct
 	BOOLEAN in_capture_band;
 	BOOLEAN will_collide;
 } ORBITAL_PREDICT_PT;
+
+typedef struct
+{
+	double x, y;
+	double t;                   /* Elapsed seconds from plan creation */
+} ORBITAL_PLAN_PT;
+
+typedef struct
+{
+	int body_idx;               /* Gravity-assist body index (0 = Star, >= 1 = Planet/Gas Giant) */
+	int flank;                  /* +1 (CCW) or -1 (CW) flyby flank */
+	double peri_r;              /* Lambert/MGA-solved periapsis radius from body center (OU) */
+	double peri_ux, peri_uy;    /* Unit vector from body center to periapsis (0,0 = dynamic) */
+	double exit_speed;          /* Target Oberth periapsis speed (OU/s, <=0 = auto) */
+	double eta;                 /* Predicted seconds until this flyby periapsis */
+	double x, y;                /* Predicted world coords of periapsis (before body arrives!) */
+	BOOLEAN passed;             /* TRUE once flagship has swung past this hop */
+} ORBITAL_SLINGSHOT_HOP;
+
+/* Multi-candidate predictive AI autopilot trajectory plan solved via Izzo (2015)
+ * Lambert transfers + Patched-Conics Powered Gravity-Assist (1-hop & 2-hop MGA)
+ * + full N-body moving-orbit verification. */
+typedef struct
+{
+	BOOLEAN valid;
+	BOOLEAN locked_at_end;
+	BOOLEAN slingshot_passed;       /* TRUE when all planned slingshot hops are completed */
+	BOOLEAN lambert_solved;         /* TRUE when Lambert/MGA contributed optimal hop parameters */
+	int target_body;
+	int num_hops;                   /* 0 = Direct, 1 = single slingshot, 2 = 2-hop MGA chain */
+	int active_hop;                 /* Index of current pending hop (0..num_hops-1) */
+	ORBITAL_SLINGSHOT_HOP hops[ORBITAL_MAX_PLAN_HOPS];
+	/* Convenience summary of primary (first/active) slingshot for HUD/minimap */
+	int slingshot_body;             /* -1 = Direct, >= 0 = active/first gravity-assist body */
+	int slingshot_flank;            /* +1 (CCW) or -1 (CW) */
+	double slingshot_x, slingshot_y;/* Predicted slingshot periapsis world coords */
+	double slingshot_eta;           /* Seconds until slingshot periapsis */
+	double intercept_x, intercept_y;/* Predicted target body coords at insertion */
+	double eta_sec;                 /* Predicted total seconds from plan start to Orbit Lock */
+	double elapsed_sec;             /* Live seconds elapsed since this plan was computed */
+	double direct_eta_sec;          /* Direct path ETA for comparison */
+	int candidates_tested;
+	int replan_count;               /* Number of mid-flight refreshes triggered by drift */
+	int num_pts;
+	ORBITAL_PLAN_PT pts[ORBITAL_MAX_PLAN_PTS];
+} ORBITAL_FLIGHT_PLAN;
 
 typedef struct
 {
@@ -177,6 +228,10 @@ typedef struct
 	int num_predict;
 	ORBITAL_PREDICT_PT predict[ORBITAL_MAX_PREDICT_PTS];
 	BOOLEAN predict_capture_ready;
+
+	/* Predictive AI autopilot full-path flight plan (shown as dotted line) */
+	ORBITAL_FLIGHT_PLAN plan;
+	double plan_refresh_timer;
 
 	/* Persistent state across Scan/Lander or Super Melee reentry */
 	BOOLEAN saved_valid;
@@ -221,6 +276,14 @@ void Orbital_UpdateFlagshipCharacteristics (void);
 void Orbital_StepBodies (double dt);
 void Orbital_ComputeGravity (double x, double y, double *ax, double *ay);
 double Orbital_WrapAngle (double a);
+
+/* Izzo (2015) 2D Lambert Problem solver in central gravity mu:
+ * Solves for departure (v1x, v1y) and arrival (v2x, v2y) velocities transferring
+ * from (r1x, r1y) to (r2x, r2y) in time-of-flight tof (> 0).
+ * dir_sign = +1 for CCW transfer, -1 for CW transfer. Returns TRUE on success. */
+BOOLEAN Orbital_SolveLambert2D (double r1x, double r1y, double r2x, double r2y,
+		double tof, double mu, int dir_sign,
+		double *v1x, double *v1y, double *v2x, double *v2y);
 
 /* Main per-frame simulation step (dt = 1/30 s) */
 void Orbital_StepFlagship (double dt,
