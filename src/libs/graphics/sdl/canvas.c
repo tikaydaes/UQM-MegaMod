@@ -94,15 +94,21 @@ TFB_DrawCanvas_Line (int x1, int y1, int x2, int y2, Color color,
 		return;
 	}
 
-	if (thickness < 2)
-	{// Ususal SD line
+	if (thickness < 2 && mode.kind != DRAW_ALPHA)
+	{// Usual SD 1px opaque line
 		SDL_LockSurface (dst);
 		line_prim (x1, y1, x2, y2, sdlColor, plotFn, mode.factor, dst);
 		SDL_UnlockSurface (dst);
 	}
+	else if (thickness < 2)
+	{// Crisp 1px Xiaolin Wu anti-aliased hairline when alpha-blended
+		SDL_LockSurface (dst);
+		line_aa_prim (x1, y1, x2, y2, sdlColor, plotFn, mode.factor, dst, 1);
+		SDL_UnlockSurface (dst);
+	}
 	else
-	{// Lines for HD with Anti-aliasing (WIP)
-		if (x1 == x2 || y1 == y2)
+	{// Anti-aliased HD lines
+		if ((x1 == x2 || y1 == y2) && mode.kind != DRAW_ALPHA)
 		{// Vertical/horizontal
 			SDL_Rect sr;
 			sr.x = MIN (x1, x2);

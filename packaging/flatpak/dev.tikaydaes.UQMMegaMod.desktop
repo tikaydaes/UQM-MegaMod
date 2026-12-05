@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=The Ur-Quan Masters MegaMod (Orbital)
+Comment=The Ur-Quan Masters MegaMod with Precursor Orbital Mechanics
+Exec=uqm-megamod-flatpak
+Icon=dev.tikaydaes.UQMMegaMod
+Terminal=false
+Type=Application
+Categories=Game;AdventureGame;StrategyGame;
+StartupNotify=true

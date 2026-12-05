@@ -377,7 +377,8 @@ while (--ac > 0)
 				GLOBAL (CurrentActivity) = MAKE_WORD (IN_INTERPLANETARY, 0);
 
 				DrawAutoPilotMessage (TRUE);
-				SetGameClockRate (INTERPLANETARY_CLOCK_RATE);
+				SetGameClockRate (optOrbitalMechanics
+						? ORBITAL_IP_CLOCK_RATE : INTERPLANETARY_CLOCK_RATE);
 				ExploreSolarSys ();
 			}
 			else

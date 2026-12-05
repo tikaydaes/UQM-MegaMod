@@ -1,0 +1,93 @@
+name: uqm-megamod-orbital
+base: core24
+version: '0.8.4-orbital'
+summary: The Ur-Quan Masters MegaMod with Precursor Orbital Mechanics
+description: |
+  The Ur-Quan Masters MegaMod enhanced with unified 2D multi-body Newtonian
+  orbital mechanics, CAD-accurate HD vector Precursor Flagship rendering,
+  hands-off orbit insertion assist, retro-jet tap braking, anti-aliased
+  trajectories, and an interactive tactical minimap.
+
+  Place UQM MegaMod content packs (*.uqm) in:
+    ~/snap/uqm-megamod-orbital/common/content/packages/
+    ~/snap/uqm-megamod-orbital/common/content/addons/
+license: GPL-2.0-or-later
+grade: stable
+confinement: strict
+
+platforms:
+  amd64:
+    build-on: amd64
+    build-for: amd64
+
+apps:
+  uqm-megamod-orbital:
+    command: bin/uqm-megamod-snap
+    desktop: share/applications/uqm-megamod-orbital.desktop
+    plugs:
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - audio-playback
+      - joystick
+      - network
+      - home
+
+parts:
+  uqm-megamod:
+    plugin: nil
+    source: .
+    build-packages:
+      - build-essential
+      - cmake
+      - ninja-build
+      - pkg-config
+      - libsdl2-dev
+      - libpng-dev
+      - libogg-dev
+      - libvorbis-dev
+      - zlib1g-dev
+    stage-packages:
+      - libsdl2-2.0-0
+      - libpng16-16t64
+      - libogg0
+      - libvorbis0a
+      - libvorbisfile3
+      - zlib1g
+    override-build: |
+      cmake -S . -B build-snap -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DUQM_DEBUG=OFF
+      ninja -C build-snap
+
+      install -Dm755 build-snap/UrQuanMasters "$CRAFT_PART_INSTALL/lib/uqm/UrQuanMasters"
+      install -Dm644 src/res/megamod.png "$CRAFT_PART_INSTALL/share/pixmaps/uqm-megamod-orbital.png"
+      install -Dm644 content/version "$CRAFT_PART_INSTALL/share/uqm-megamod/content/version"
+
+      mkdir -p "$CRAFT_PART_INSTALL/bin" "$CRAFT_PART_INSTALL/share/applications"
+      cat > "$CRAFT_PART_INSTALL/bin/uqm-megamod-snap" <<'EOF'
+      #!/bin/sh
+      CONTENT_DIR="$SNAP_USER_COMMON/content"
+      if [ ! -d "$CONTENT_DIR/packages" ]; then
+        mkdir -p "$CONTENT_DIR/packages" "$CONTENT_DIR/addons"
+        cp -n "$SNAP/share/uqm-megamod/content/version" "$CONTENT_DIR/version" 2>/dev/null || true
+      fi
+      exec "$SNAP/lib/uqm/UrQuanMasters" \
+        --contentdir="$CONTENT_DIR" \
+        --configdir="$SNAP_USER_DATA/.uqm-megamod" \
+        "$@"
+      EOF
+      chmod 755 "$CRAFT_PART_INSTALL/bin/uqm-megamod-snap"
+
+      cat > "$CRAFT_PART_INSTALL/share/applications/uqm-megamod-orbital.desktop" <<'EOF'
+      [Desktop Entry]
+      Name=The Ur-Quan Masters MegaMod (Orbital)
+      Comment=The Ur-Quan Masters MegaMod with Precursor Orbital Mechanics
+      Exec=uqm-megamod-orbital
+      Icon=${SNAP}/share/pixmaps/uqm-megamod-orbital.png
+      Terminal=false
+      Type=Application
+      Categories=Game;AdventureGame;StrategyGame;
+      EOF

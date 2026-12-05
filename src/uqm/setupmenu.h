@@ -444,7 +444,7 @@ typedef struct globalopts_struct {
 	OPT_DIRECTJOY dirJoy[2];
 	OPT_ENABLABLE fullscreen, subtitles, scanlines, fps, stereo, music3do,
 			musicremix, speech, cheatMode, mainMenuMusic,
-			nebulae, orbitingPlanets, texturedPlanets, godMode, bubbleWarp,
+			nebulae, orbitingPlanets, orbitalMechanics, texturedPlanets, godMode, bubbleWarp,
 			unlockShips, headStart, autoButtons, infiniteRU, skipIntro,
 			infiniteFuel, partialPickup, submenu, infiniteCredits,
 			customBorder, volasMusic, wholeFuel,

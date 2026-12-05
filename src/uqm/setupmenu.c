@@ -3016,6 +3016,7 @@ GetGlobalOptions (GLOBALOPTS *opts)
 	opts->unscaledStarSystem = optUnscaledStarSystem;
 	opts->planetStyle = is3DO (optPlanetStyle);
 	opts->orbitingPlanets = optOrbitingPlanets;
+	opts->orbitalMechanics = optOrbitalMechanics;
 	opts->texturedPlanets = optTexturedPlanets;
 
 	// Orbit
@@ -3317,6 +3318,7 @@ SetGlobalOptions (GLOBALOPTS *opts)
 	PutBoolOpt (&optUnscaledStarSystem, &opts->unscaledStarSystem, "mm.unscaledStarSystem", FALSE);
 	PutConsOpt (&optPlanetStyle, &opts->planetStyle, "mm.planetStyle", FALSE);
 	PutBoolOpt (&optOrbitingPlanets, &opts->orbitingPlanets, "mm.orbitingPlanets", FALSE);
+	PutBoolOpt (&optOrbitalMechanics, &opts->orbitalMechanics, "mm.orbitalMechanics", FALSE);
 	PutBoolOpt (&optTexturedPlanets, &opts->texturedPlanets, "mm.texturedPlanets", FALSE);
 	
 	// Orbit

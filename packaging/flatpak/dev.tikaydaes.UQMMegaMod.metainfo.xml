@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.tikaydaes.UQMMegaMod</id>
+  <name>The Ur-Quan Masters MegaMod (Orbital)</name>
+  <summary>The Ur-Quan Masters MegaMod with Precursor Orbital Mechanics</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-2.0-or-later</project_license>
+  <description>
+    <p>
+      The Ur-Quan Masters MegaMod fork featuring unified 2D multi-body Newtonian
+      orbital mechanics, a CAD-accurate HD vector Precursor Flagship, hands-off
+      orbit insertion assist, forward retro-jet tap braking, anti-aliased
+      trajectories, and an auto-zooming interactive tactical minimap.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.tikaydaes.UQMMegaMod.desktop</launchable>
+  <url type="homepage">https://github.com/tikaydaes/UQM-MegaMod</url>
+  <releases>
+    <release version="0.8.4-orbital" date="2026-12-05"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

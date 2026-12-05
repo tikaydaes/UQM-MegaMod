@@ -56,7 +56,8 @@ void draw_cheats_menu (void)
 		{
 			LockGameClock ();
 			if (GLOBAL (CurrentActivity) & IN_INTERPLANETARY)
-				SetGameClockRate (INTERPLANETARY_CLOCK_RATE);
+				SetGameClockRate (optOrbitalMechanics
+						? ORBITAL_IP_CLOCK_RATE : INTERPLANETARY_CLOCK_RATE);
 			else if (GLOBAL (CurrentActivity) & IN_HYPERSPACE)
 				SetGameClockRate (HYPERSPACE_CLOCK_RATE);
 			UnlockGameClock ();

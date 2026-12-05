@@ -154,6 +154,7 @@ struct options_struct
 	DECL_CONFIG_OPTION(bool,  mainMenuMusic);
 	DECL_CONFIG_OPTION(bool,  nebulae);
 	DECL_CONFIG_OPTION(bool,  orbitingPlanets);
+	DECL_CONFIG_OPTION(bool,  orbitalMechanics);
 	DECL_CONFIG_OPTION(bool,  texturedPlanets);
 	DECL_CONFIG_OPTION(int,   optDateFormat);
 	DECL_CONFIG_OPTION(bool,  infiniteFuel);
@@ -375,6 +376,7 @@ int main(int argc, char** argv)
 		INIT_CONFIG_OPTION(  mainMenuMusic,     true ),
 		INIT_CONFIG_OPTION(  nebulae,           false ),
 		INIT_CONFIG_OPTION(  orbitingPlanets,   false ),
+		INIT_CONFIG_OPTION(  orbitalMechanics,  true ),
 		INIT_CONFIG_OPTION(  texturedPlanets,   false ),
 		INIT_CONFIG_OPTION(  optDateFormat,     0 ),
 		INIT_CONFIG_OPTION(  infiniteFuel,      false ),
@@ -612,6 +614,7 @@ int main(int argc, char** argv)
 	optMainMenuMusic = options.mainMenuMusic.value;
 	optNebulae = options.nebulae.value;
 	optOrbitingPlanets = options.orbitingPlanets.value;
+	optOrbitalMechanics = options.orbitalMechanics.value;
 	optTexturedPlanets = options.texturedPlanets.value;
  	optCheatMode = options.cheatMode.value;
 	optDateFormat = options.optDateFormat.value;
@@ -1103,6 +1106,7 @@ getUserConfigOptions (struct options_struct *options)
 	getBoolConfigValue (&options->mainMenuMusic, "mm.mainMenuMusic");
 	getBoolConfigValue (&options->nebulae, "mm.nebulae");
 	getBoolConfigValue (&options->orbitingPlanets, "mm.orbitingPlanets");
+	getBoolConfigValue (&options->orbitalMechanics, "mm.orbitalMechanics");
 	getBoolConfigValue (&options->texturedPlanets, "mm.texturedPlanets");
 		
 	if (res_IsInteger ("mm.dateFormat") && !options->optDateFormat.set)

@@ -65,6 +65,7 @@ extern OPT_ENABLABLE optSkipIntro;
 extern OPT_ENABLABLE optMainMenuMusic;
 extern OPT_ENABLABLE optNebulae;
 extern OPT_ENABLABLE optOrbitingPlanets;
+extern OPT_ENABLABLE optOrbitalMechanics;
 extern OPT_ENABLABLE optTexturedPlanets;
 extern int optDateFormat;
 extern OPT_ENABLABLE optInfiniteFuel;

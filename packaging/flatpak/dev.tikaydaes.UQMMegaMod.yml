@@ -1,0 +1,32 @@
+app-id: dev.tikaydaes.UQMMegaMod
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: uqm-megamod-flatpak
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  - --device=all
+  - --persist=.uqm-megamod
+  - --filesystem=xdg-data/uqm-megamod:create
+
+modules:
+  - name: uqm-megamod
+    buildsystem: simple
+    build-commands:
+      - cmake -S . -B build-flatpak -G Ninja -DCMAKE_BUILD_TYPE=Release -DUQM_DEBUG=OFF
+      - ninja -C build-flatpak
+      - install -Dm755 build-flatpak/UrQuanMasters /app/lib/uqm/UrQuanMasters
+      - install -Dm755 packaging/flatpak/uqm-megamod-flatpak.sh /app/bin/uqm-megamod-flatpak
+      - install -Dm644 content/version /app/share/uqm-megamod/content/version
+      - install -Dm644 src/res/megamod.png /app/share/icons/hicolor/256x256/apps/dev.tikaydaes.UQMMegaMod.png
+      - install -Dm644 packaging/flatpak/dev.tikaydaes.UQMMegaMod.desktop /app/share/applications/dev.tikaydaes.UQMMegaMod.desktop
+      - install -Dm644 packaging/flatpak/dev.tikaydaes.UQMMegaMod.metainfo.xml /app/share/metainfo/dev.tikaydaes.UQMMegaMod.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..

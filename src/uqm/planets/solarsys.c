@@ -17,6 +17,8 @@
  */
 
 #include "solarsys.h"
+#include "orbital_sim.h"
+#include "orbital_view.h"
 #include "lander.h"
 #include "../build.h"
 #include "../colors.h"
@@ -59,6 +61,7 @@
 #include <math.h>
 #include <time.h>
 
+#include SDL_INCLUDE(SDL.h)
 #include SDL_INCLUDE(SDL_version.h)
 
 //#define DEBUG_STARSEED
@@ -1376,13 +1379,15 @@ FreeSolarSys (void)
 	
 	StopMusic ();
 
-	if (optTexturedPlanets)
+	if (optTexturedPlanets || optOrbitalMechanics)
 	{
 		// BW: clean up data generated for textured IP planets
 		for (i = 0, pCurDesc = pSolarSysState->PlanetDesc;
 				i < pSolarSysState->SunDesc[0].NumPlanets; ++i, ++pCurDesc)
 		{
-			DestroyOrbitStruct (&pCurDesc->orbit, PLANET_DIAMETER);
+			if (pCurDesc->orbit.lpTopoData || pCurDesc->orbit.SphereFrame
+					|| pCurDesc->orbit.ObjectFrame)
+				DestroyOrbitStruct (&pCurDesc->orbit, PLANET_DIAMETER);
 			// JMS: Not sure if these do any good...
 			DestroyStringTable (
 					ReleaseStringTable (pSolarSysState->XlatRef));
@@ -2676,12 +2681,443 @@ UpdateSolarSys (void)
 	return TRUE;
 }
 
+/* Helper: resolve Sol's custom HD planet/moon texture masks if present */
+static RESOURCE
+getSolPlanetMask (COUNT p_idx)
+{
+	if (CurStarDescPtr->Index != SOL_DEFINED)
+		return NULL;
+	if (!solTexturesPresent)
+		return (p_idx == 2) ? EARTH_MASK_ANIM : NULL;
+
+	switch (p_idx)
+	{
+		case 0: return IP_MERCURY_MASK_ANIM;
+		case 1: return IP_VENUS_MASK_ANIM;
+		case 2: return EARTH_MASK_ANIM;
+		case 3: return IP_MARS_MASK_ANIM;
+		case 4: return IP_JUPITER_MASK_ANIM;
+		case 5: return IP_SATURN_MASK_ANIM;
+		case 6: return IP_URANUS_MASK_ANIM;
+		case 7: return IP_NEPTUNE_MASK_ANIM;
+		case 8: return IP_PLUTO_MASK_ANIM;
+		default: return NULL;
+	}
+}
+
+static RESOURCE
+getSolMoonMask (COUNT p_idx, COUNT m_idx)
+{
+	if (CurStarDescPtr->Index != SOL_DEFINED || !solTexturesPresent)
+		return NULL;
+
+	switch (p_idx)
+	{
+		case 2: if (m_idx == 1) return IP_LUNA_MASK_ANIM; break;
+		case 4:
+			switch (m_idx)
+			{
+				case 0: return IP_IO_MASK_ANIM;
+				case 1: return IP_EUROPA_MASK_ANIM;
+				case 2: return IP_GANYMEDE_MASK_ANIM;
+				case 3: return IP_CALLISTO_MASK_ANIM;
+			}
+			break;
+		case 5: return IP_TITAN_MASK_ANIM;
+		case 7: return IP_TRITON_MASK_ANIM;
+		case 8: return IP_CHARON_MASK_ANIM;
+	}
+	return NULL;
+}
+
+/* Generate NATIVE-RESOLUTION scan/surface 3D spheres for every planet AND moon
+ * directly at their exact on-screen pixel diameters (up to 300px in 4x HD —
+ * matching UQM's 972x300 HD surface maps 1:1 with ZERO upscaling!). */
+static void
+GenerateOrbitalBodyTextures (void)
+{
+	COUNT p_idx, m_idx;
+	PLANET_DESC *previousOrbitalDesc = pSolarSysState->pOrbitalDesc;
+	double scale = OrbitalView_MaxPixelsPerOU ();
+	SIZE max_planet_diam = IS_HD ? 480 : 120;
+	SIZE max_moon_diam = IS_HD ? 200 : 56;
+
+	if (pSolarSysState->SunDesc[0].radius <= 0)
+		pSolarSysState->SunDesc[0].radius = MAX_ZOOM_RADIUS;
+
+	/* 1. Generate every planet at its true native on-screen sphere diameter */
+	for (p_idx = 0; p_idx < pSolarSysState->SunDesc[0].NumPlanets; ++p_idx)
+	{
+		PLANET_DESC *pDesc = &pSolarSysState->PlanetDesc[p_idx];
+		int body_idx = Orbital_FindBodyByPlanetMoon ((int)p_idx, -1);
+
+		if (body_idx >= 1 && !Orbital_IsSpecialStation (pDesc->data_index))
+		{
+			ORBITAL_BODY *pb = &OrbitalSys.bodies[body_idx];
+			RESOURCE maskanim = getSolPlanetMask (p_idx);
+			SIZE diam = (SIZE)floor (pb->surf_radius * 2.0 * scale + 0.5);
+
+			if (diam < 28) diam = 28;
+			if (diam > max_planet_diam) diam = max_planet_diam;
+			diam &= ~1; /* even diameter for symmetric sphere projection */
+
+			DoPlanetaryAnalysis (&pSolarSysState->SysInfo, pDesc);
+			pSolarSysState->pOrbitalDesc = pDesc;
+
+			/* Match Sol's canonical rotation periods, axial tilts & gas-giant rings */
+			if (CurStarDescPtr->Index == SOL_DEFINED)
+			{
+				switch (p_idx)
+				{
+					case 0: /* Mercury */
+						pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 3;
+						pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 59 * 240;
+						break;
+					case 1: /* Venus */
+						pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 177;
+						pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 243 * 240;
+						break;
+					case 2: /* Earth */
+						pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 23;
+						pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 240;
+						break;
+					case 3: /* Mars */
+						pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 24;
+						pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 246;
+						break;
+					case 4: /* Jupiter */
+						pSolarSysState->SysInfo.PlanetInfo.AtmoDensity = GAS_GIANT_ATMOSPHERE;
+						pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 3;
+						pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 98;
+						break;
+					case 5: /* Saturn */
+						pSolarSysState->SysInfo.PlanetInfo.AtmoDensity = GAS_GIANT_ATMOSPHERE;
+						pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 27;
+						pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 102;
+						break;
+					case 6: /* Uranus */
+						pSolarSysState->SysInfo.PlanetInfo.AtmoDensity = GAS_GIANT_ATMOSPHERE;
+						pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 98;
+						pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 172;
+						break;
+					case 7: /* Neptune */
+						pSolarSysState->SysInfo.PlanetInfo.AtmoDensity = GAS_GIANT_ATMOSPHERE;
+						pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 30;
+						pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 182;
+						break;
+					case 8: /* Pluto */
+						pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 119;
+						pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 1533;
+						break;
+				}
+			}
+
+			GeneratePlanetSurface (pDesc,
+					maskanim ? CaptureDrawable (LoadGraphic (maskanim)) : NULL,
+					GENERATE_PERIMETER (diam), diam);
+
+			/* Transfer ownership into OrbitalSys so cleanup uses exact per-body diam */
+			pDesc->orbit = pSolarSysState->Orbit;
+			PrepareNextRotationFrameForIP (pDesc, 0);
+
+			Orbital_AttachBodyTexture (body_idx, pDesc->orbit, diam);
+			pb->desc_copy.rotwidth = pDesc->rotwidth;
+			pb->desc_copy.rotheight = pDesc->rotheight;
+			pb->desc_copy.rot_speed = pDesc->rot_speed;
+			pb->desc_copy.rotFrameIndex = pDesc->rotFrameIndex;
+			pb->desc_copy.rotPointIndex = pDesc->rotPointIndex;
+			pb->desc_copy.radius = pDesc->radius;
+			memset (&pDesc->orbit, 0, sizeof (pDesc->orbit));
+			memset (&pSolarSysState->Orbit, 0, sizeof (pSolarSysState->Orbit));
+
+			DestroyStringTable (ReleaseStringTable (pSolarSysState->XlatRef));
+			pSolarSysState->XlatRef = 0;
+			DestroyDrawable (ReleaseDrawable (pSolarSysState->TopoFrame));
+			pSolarSysState->TopoFrame = 0;
+			DestroyColorMap (ReleaseColorMap (pSolarSysState->OrbitalCMap));
+			pSolarSysState->OrbitalCMap = 0;
+		}
+
+		/* 2. Generate every moon at its true native on-screen sphere diameter */
+		if (pDesc->NumPlanets == 0)
+			continue;
+
+		GenerateMoons (pSolarSysState, pDesc);
+
+		for (m_idx = 0; m_idx < pDesc->NumPlanets; ++m_idx)
+		{
+			PLANET_DESC *mDesc = &pSolarSysState->MoonDesc[m_idx];
+			int moon_body_idx;
+
+			if (Orbital_IsSpecialStation (mDesc->data_index))
+				continue;
+
+			moon_body_idx = Orbital_FindBodyByPlanetMoon ((int)p_idx, (int)m_idx);
+			if (moon_body_idx >= 1)
+			{
+				ORBITAL_BODY *mb = &OrbitalSys.bodies[moon_body_idx];
+				RESOURCE moonMask = getSolMoonMask (p_idx, m_idx);
+				SIZE diam = (SIZE)floor (mb->surf_radius * 2.0 * scale + 0.5);
+
+				if (diam < 24) diam = 24;
+				if (diam > max_moon_diam) diam = max_moon_diam;
+				diam &= ~1;
+
+				DoPlanetaryAnalysis (&pSolarSysState->SysInfo, mDesc);
+				if (CurStarDescPtr->Index == SOL_DEFINED)
+				{
+					pSolarSysState->SysInfo.PlanetInfo.AxialTilt = 0;
+					switch (p_idx)
+					{
+						case 2: /* Earth -> Luna (29-day tidally locked rotation) */
+							if (m_idx == 1)
+								pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 240 * 29;
+							break;
+						case 4: /* Jupiter -> Io, Europa, Ganymede, Callisto */
+							if (m_idx == 0) pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 390;
+							else if (m_idx == 1) pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 840;
+							else if (m_idx == 2) pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 1728;
+							else if (m_idx == 3) pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 4008;
+							break;
+						case 5: /* Saturn -> Titan */
+							if (m_idx == 0) pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 3816;
+							break;
+						case 7: /* Neptune -> Triton */
+							if (m_idx == 0) pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 4300;
+							break;
+						case 8: /* Pluto -> Charon */
+							if (m_idx == 0) pSolarSysState->SysInfo.PlanetInfo.RotationPeriod = 1533;
+							break;
+					}
+				}
+				pSolarSysState->pOrbitalDesc = mDesc;
+
+				GeneratePlanetSurface (mDesc,
+						moonMask ? CaptureDrawable (LoadGraphic (moonMask)) : NULL,
+						GENERATE_PERIMETER (diam), diam);
+
+				mDesc->orbit = pSolarSysState->Orbit;
+				PrepareNextRotationFrameForIP (mDesc, 0);
+
+				Orbital_AttachBodyTexture (moon_body_idx, mDesc->orbit, diam);
+				mb->desc_copy.rotwidth = mDesc->rotwidth;
+				mb->desc_copy.rotheight = mDesc->rotheight;
+				mb->desc_copy.rot_speed = mDesc->rot_speed;
+				mb->desc_copy.rotFrameIndex = mDesc->rotFrameIndex;
+				mb->desc_copy.rotPointIndex = mDesc->rotPointIndex;
+				mb->desc_copy.radius = pDesc->radius;
+				memset (&mDesc->orbit, 0, sizeof (mDesc->orbit));
+				memset (&pSolarSysState->Orbit, 0, sizeof (pSolarSysState->Orbit));
+
+				DestroyStringTable (ReleaseStringTable (pSolarSysState->XlatRef));
+				pSolarSysState->XlatRef = 0;
+				DestroyDrawable (ReleaseDrawable (pSolarSysState->TopoFrame));
+				pSolarSysState->TopoFrame = 0;
+				DestroyColorMap (ReleaseColorMap (pSolarSysState->OrbitalCMap));
+				pSolarSysState->OrbitalCMap = 0;
+			}
+		}
+	}
+
+	pSolarSysState->pBaseDesc = pSolarSysState->PlanetDesc;
+	pSolarSysState->pOrbitalDesc = previousOrbitalDesc;
+}
+
+static void
+Orbital_IP_frame (void)
+{
+	static BOOLEAN prev_action = FALSE;
+	static BOOLEAN prev_special = FALSE;
+	static BOOLEAN prev_next = FALSE;
+	static BOOLEAN prev_map = FALSE;
+	static SIZE rot_counter = 0;
+	BOOLEAN turn_left, turn_right, thrust_up, brake_down;
+	BOOLEAN action_now, special_now, next_now, map_now;
+	BOOLEAN action_edge, special_edge, next_edge, map_edge;
+	BATTLE_INPUT_STATE InputState;
+	const Uint8 *kb;
+
+	SetContext (SpaceContext);
+
+	if (!OrbitalSys.initialized || OrbitalSys.star_ptr != CurStarDescPtr)
+	{
+		Orbital_InitSystem (FALSE);
+		GenerateOrbitalBodyTextures ();
+		OrbitalView_Init ();
+	}
+
+	if (RedrawSolarSys)
+		RedrawSolarSys = FALSE;
+
+	kb = SDL_GetKeyboardState (NULL);
+
+	/* Continuous flight inputs (keyboard + directional joystick) */
+	InputState = GetDirectionalJoystickInput (
+			GetFrameIndex (GLOBAL (ShipStamp.frame)), 0);
+
+	turn_left = CurrentInputState.key[PlayerControls[0]][KEY_LEFT]
+			|| (InputState & BATTLE_LEFT);
+	turn_right = CurrentInputState.key[PlayerControls[0]][KEY_RIGHT]
+			|| (InputState & BATTLE_RIGHT);
+	thrust_up = CurrentInputState.key[PlayerControls[0]][KEY_UP]
+			|| CurrentInputState.key[PlayerControls[0]][KEY_THRUST]
+			|| (InputState & BATTLE_THRUST);
+	brake_down = CurrentInputState.key[PlayerControls[0]][KEY_DOWN]
+			|| (InputState & BATTLE_DOWN);
+
+	/* One-shot action edges — include direct SDL M and J keys regardless of menu.key */
+	action_now = CurrentInputState.key[PlayerControls[0]][KEY_WEAPON]
+			|| CurrentInputState.menu[KEY_MENU_SELECT]
+			|| (InputState & BATTLE_WEAPON);
+	special_now = CurrentInputState.key[PlayerControls[0]][KEY_SPECIAL]
+			|| CurrentInputState.menu[KEY_MENU_SPECIAL]
+			|| (kb && kb[SDL_SCANCODE_J])
+			|| (InputState & BATTLE_SPECIAL);
+	next_now = CurrentInputState.menu[KEY_MENU_NEXT] != 0
+			|| (kb && kb[SDL_SCANCODE_TAB]);
+	map_now = CurrentInputState.menu[KEY_MENU_TOGGLEMAP] != 0
+			|| (kb && kb[SDL_SCANCODE_M]);
+
+	action_edge = (action_now && !prev_action)
+			|| PulsedInputState.menu[KEY_MENU_SELECT];
+	special_edge = (special_now && !prev_special)
+			|| PulsedInputState.menu[KEY_MENU_SPECIAL];
+	next_edge = (next_now && !prev_next)
+			|| PulsedInputState.menu[KEY_MENU_NEXT];
+	map_edge = (map_now && !prev_map)
+			|| PulsedInputState.menu[KEY_MENU_TOGGLEMAP];
+
+	prev_action = action_now;
+	prev_special = special_now;
+	prev_next = next_now;
+	prev_map = map_now;
+
+	/* Starmap HyperSpace autopilot integration */
+	if (GLOBAL (autopilot.x) != ~0 && GLOBAL (autopilot.y) != ~0)
+	{
+		if (turn_left || turn_right || thrust_up || brake_down)
+		{
+			GLOBAL (autopilot.x) = ~0;
+			GLOBAL (autopilot.y) = ~0;
+			if (ValidPoint (LoadAdvancedAutoPilot ())
+					|| ValidPoint (LoadAdvancedQuasiPilot ()))
+			{
+				ZeroAdvancedAutoPilot ();
+				ZeroAdvancedQuasiPilot ();
+			}
+		}
+		else if (OrbitalSys.jump_available)
+		{
+			Orbital_ResetSavedState ();
+			GLOBAL (CurrentActivity) |= END_INTERPLANETARY;
+			return;
+		}
+		else if (OrbitalSys.flagship.mode != ORBITAL_MODE_AUTOPILOT
+				|| OrbitalSys.flagship.autopilot_target != ORBITAL_TARGET_RIM)
+		{
+			Orbital_SetTarget (ORBITAL_TARGET_RIM, TRUE);
+		}
+	}
+
+	if (map_edge)
+		OrbitalView_ToggleFullMap ();
+
+	if (next_edge)
+		Orbital_CycleTarget (1);
+
+	/* Mouse targeting on PiP minimap, full tactical map, or main viewport */
+	OrbitalView_HandleMouse ();
+
+	/* Special / J key: intra-system HyperSpace jump when Jump Available, else engage Autopilot */
+	if (special_edge)
+	{
+		if (OrbitalSys.jump_available)
+		{
+			Orbital_ResetSavedState ();
+			GLOBAL (CurrentActivity) |= END_INTERPLANETARY;
+			return;
+		}
+		else
+		{
+			Orbital_EngageAutopilot ();
+		}
+	}
+
+	/* Action key (Fire/Enter/Space): open Planet Scan/Lander when Orbit Locked,
+	 * otherwise engage Precursor Autopilot to the selected target. If the zoomed
+	 * tactical minimap is open, unzoom it as soon as Enter confirms the target! */
+	if (action_edge)
+	{
+		if (OrbitalView.full_map_open)
+			OrbitalView.full_map_open = FALSE;
+
+		if (Orbital_CanEnterOrbit ())
+		{
+			PLANET_DESC *target_world =
+					Orbital_PrepareOrbitEntry (Orbital_GetLockedBody ());
+			if (target_world)
+			{
+				enterOrbital (target_world);
+				return;
+			}
+		}
+		else
+		{
+			Orbital_EngageAutopilot ();
+		}
+	}
+
+	/* Step Newtonian physics simulation (30 Hz) */
+	Orbital_StepFlagship (1.0 / 30.0,
+			turn_left, turn_right, thrust_up, brake_down);
+
+	if (GLOBAL (CurrentActivity) & END_INTERPLANETARY)
+	{
+		Orbital_ResetSavedState ();
+		return;
+	}
+
+	/* Slowly rotate only nearby/visible textured planets & moons (keeps 60 FPS crisp!) */
+	++rot_counter;
+	{
+		int bi;
+		double cull_dist = ((double)SIS_SCREEN_WIDTH / OrbitalView_PixelsPerOU ()) * 1.45;
+		for (bi = 1; bi < OrbitalSys.num_bodies; ++bi)
+		{
+			ORBITAL_BODY *b = &OrbitalSys.bodies[bi];
+			if (b->is_special || !b->owns_orbit_tex)
+				continue;
+			if (fabs (b->x - OrbitalView.cam_x) > cull_dist + b->surf_radius * 2.0
+					|| fabs (b->y - OrbitalView.cam_y) > cull_dist + b->surf_radius * 2.0)
+				continue;
+			if (b->desc_copy.orbit.SphereFrame)
+			{
+				PrepareNextRotationFrameForIP (&b->desc_copy, rot_counter);
+			}
+		}
+	}
+
+	/* Run UQM element queue (steps alien Newtonian AI & encounter collisions),
+	 * then draw the complete fixed-scale orbital viewport + minimap + HUD
+	 * inside a single atomic BatchGraphics() to avoid flicker or legacy stamps. */
+	BatchGraphics ();
+	RedrawQueue (FALSE);
+	OrbitalView_DrawFrame ();
+	UnbatchGraphics ();
+}
+
 // Normally called by DoIpFlight() to process a frame
 static void
 IP_frame (void)
 {
 	BOOLEAN locChange;
 	SIZE newRadius;
+
+	if (optOrbitalMechanics)
+	{
+		Orbital_IP_frame ();
+		return;
+	}
 
 	SetContext (SpaceContext);
 	ProcessShipControls ();
@@ -2977,23 +3413,45 @@ EnterPlanetOrbit (void)
 	{	// Reload the system and return to the inner view
 		PLANET_DESC *orbital = LoadSolarSys ();
 		assert (!orbital);
-		CheckZoomLevel ();
-		ValidateOrbits ();
-		ValidateInnerOrbits ();
-		ResetSolarSys ();
-
-		if (optTexturedPlanets)
+		if (optOrbitalMechanics)
 		{
-			if (worldIsMoon (pSolarSysState, pSolarSysState->pOrbitalDesc))
-				GenerateTexturedMoons (pSolarSysState,
-					pSolarSysState->pOrbitalDesc->pPrevDesc);
-			else
-				GenerateTexturedMoons (pSolarSysState,
-					pSolarSysState->pOrbitalDesc);
+			Orbital_InitSystem (TRUE);
+			GenerateOrbitalBodyTextures ();
+			OrbitalView_Init ();
+			if (OrbitalSys.exit_orbit_and_cycle)
+			{
+				OrbitalSys.exit_orbit_and_cycle = FALSE;
+				Orbital_CycleTarget (1);
+			}
+			ResetSolarSys ();
+			RepairSISBorder ();
+			SetContext (SpaceContext);
+			SetTransitionSource (NULL);
+			BatchGraphics ();
+			OrbitalView_DrawFrame ();
+			ScreenTransition (optScrTrans, NULL);
+			UnbatchGraphics ();
 		}
+		else
+		{
+			CheckZoomLevel ();
+			ValidateOrbits ();
+			ValidateInnerOrbits ();
+			ResetSolarSys ();
 
-		RepairSISBorder ();
-		TransitionSystemIn ();
+			if (optTexturedPlanets)
+			{
+				if (worldIsMoon (pSolarSysState, pSolarSysState->pOrbitalDesc))
+					GenerateTexturedMoons (pSolarSysState,
+						pSolarSysState->pOrbitalDesc->pPrevDesc);
+				else
+					GenerateTexturedMoons (pSolarSysState,
+						pSolarSysState->pOrbitalDesc);
+			}
+
+			RepairSISBorder ();
+			TransitionSystemIn ();
+		}
 	}
 }
 
@@ -3034,11 +3492,21 @@ InitSolarSys (void)
 	SetContextBackGroundColor (BLACK_COLOR);
 
 	orbital = LoadSolarSys ();
-	InnerSystem = CheckZoomLevel ();
-	ValidateOrbits ();
+	if (optOrbitalMechanics)
+	{
+		Orbital_InitSystem (Reentry);
+		GenerateOrbitalBodyTextures ();
+		OrbitalView_Init ();
+		InnerSystem = FALSE;
+	}
+	else
+	{
+		InnerSystem = CheckZoomLevel ();
+		ValidateOrbits ();
 
-	if (InnerSystem)
-		ValidateInnerOrbits ();
+		if (InnerSystem)
+			ValidateInnerOrbits ();
+	}
 
 	if (Reentry)
 	{
@@ -3084,8 +3552,13 @@ InitSolarSys (void)
 		if (LastActivity == (CHECK_LOAD | CHECK_RESTART))
 		{	// Starting a new game, NOT from load!
 			// We have to fade the screen in from intro or menu
-			DrawOuterSystem ();
-			RedrawQueue (FALSE);
+			if (optOrbitalMechanics)
+				OrbitalView_DrawFrame ();
+			else
+			{
+				DrawOuterSystem ();
+				RedrawQueue (FALSE);
+			}
 			UnbatchGraphics ();
 			FadeScreen (FadeAllToColor, ONE_SECOND / 2);
 			NewGameInit = TRUE;
@@ -3099,18 +3572,25 @@ InitSolarSys (void)
 		}
 		else
 		{	// Entered a new system, or loaded into inner or outer
-			if (InnerSystem)
+			if (optOrbitalMechanics)
 			{
- 				if (optTexturedPlanets)
-					GenerateTexturedMoons (pSolarSysState,
-							pSolarSysState->pOrbitalDesc);
- 				DrawInnerSystem ();
+				OrbitalView_DrawFrame ();
 			}
 			else
 			{
-				DrawOuterSystem ();
+				if (InnerSystem)
+				{
+					if (optTexturedPlanets)
+						GenerateTexturedMoons (pSolarSysState,
+								pSolarSysState->pOrbitalDesc);
+					DrawInnerSystem ();
+				}
+				else
+				{
+					DrawOuterSystem ();
+				}
+				RedrawQueue (FALSE);
 			}
-			RedrawQueue (FALSE);
 			ScreenTransition (optScrTrans, NULL);
 			UnbatchGraphics ();
 
@@ -3183,8 +3663,16 @@ UninitSolarSys (void)
 
 	if (GLOBAL (CurrentActivity) & END_INTERPLANETARY)
 	{
+		Orbital_ResetSavedState ();
+		Orbital_FreeSystem ();
 		endInterPlanetary ();
 		return;
+	}
+
+	if (optOrbitalMechanics && OrbitalSys.initialized)
+	{
+		Orbital_SaveStateForTransition ();
+		Orbital_FreeSystem ();
 	}
 
 	if ((GLOBAL (CurrentActivity) & START_ENCOUNTER) && EncounterGroup)

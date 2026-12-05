@@ -84,6 +84,9 @@ typedef enum
 //   rate is closer to 23 seconds per game day. The clock is faster, but
 //   the flagship also moves faster.
 #define INTERPLANETARY_CLOCK_RATE 30
+// Slower IP clock rate for Orbital Mechanics (~144 real sec = 1 game day,
+// ~6 real sec = 1 in-game hour; safe under 16-bit SIZE even with TD Slow x6).
+#define ORBITAL_IP_CLOCK_RATE 180
 
 extern BOOLEAN InitGameClock (void);
 extern BOOLEAN UninitGameClock (void);

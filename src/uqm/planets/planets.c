@@ -17,6 +17,7 @@
  */
 
 #include "planets.h"
+#include "orbital_sim.h"
 
 #include "scan.h"
 #include "lander.h"
@@ -647,6 +648,16 @@ DoPlanetOrbit (MENU_STATE *pMS)
 	if ((GLOBAL (CurrentActivity) & (CHECK_ABORT | CHECK_LOAD))
 			|| GLOBAL_SIS (CrewEnlisted) == (COUNT)~0)
 		return FALSE;
+
+	/* Pressing Tab in Orbit/Scan menu exits orbit back to interplanetary flight
+	 * and cycles directly to the next planet/moon target! */
+	if (optOrbitalMechanics
+			&& (OrbitalSys.exit_orbit_and_cycle || PulsedInputState.menu[KEY_MENU_NEXT]))
+	{
+		OrbitalSys.exit_orbit_and_cycle = TRUE;
+		SetFlashRect (NULL, FALSE);
+		return FALSE;
+	}
 
 	// XXX: pMS actually refers to pSolarSysState->MenuState
 	handled = DoMenuChooser (pMS, PM_SCAN);

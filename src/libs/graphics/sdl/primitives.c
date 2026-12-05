@@ -576,62 +576,206 @@ void
 line_aa_prim (int x1, int y1, int x2, int y2, Uint32 color, RenderPixelFn plot,
 	int factor, SDL_Surface *dst, BYTE thickness)
 {
-	int d, x, y, ax, ay, sx, sy, dx, dy;
 	SDL_Rect clip_r;
 
 	SDL_GetClipRect (dst, &clip_r);
 	if (!clip_line (&x1, &y1, &x2, &y2, &clip_r))
 		return; // line is completely outside clipping rectangle
 
-	clip_r.w = clip_r.h = thickness;
-
-	dx = x2-x1;
-	ax = ((dx < 0) ? -dx : dx) << 1;
-	sx = (dx < 0) ? -1 : 1;
-	dy = y2-y1;
-	ay = ((dy < 0) ? -dy : dy) << 1;
-	sy = (dy < 0) ? -1 : 1;
-
-	x = x1;
-	y = y1;
-	if (ax > ay) 
+	/* True Xiaolin Wu / distance-coverage anti-aliased line rendering on 32bpp RGB surfaces */
+	if (dst->format->BytesPerPixel == 4 && dst->format->Amask == 0)
 	{
-		d = ay - (ax >> 1);
-		for (;;) 
-		{
-			clip_r.x = x;
-			clip_r.y = y;
+		RenderPixelFn alpha_plot = renderpixel_for (dst, renderAlpha, FALSE);
+		int base_a = (plot == alpha_plot && factor >= 0 && factor <= 255) ? factor : 255;
+		int cx0 = clip_r.x;
+		int cy0 = clip_r.y;
+		int cx1 = clip_r.x + clip_r.w - 1;
+		int cy1 = clip_r.y + clip_r.h - 1;
+		double dx = (double)(x2 - x1);
+		double dy = (double)(y2 - y1);
+		double adx = (dx < 0.0) ? -dx : dx;
+		double ady = (dy < 0.0) ? -dy : dy;
+		double len = sqrt (dx * dx + dy * dy);
 
-			fillrect_prim (clip_r, color, plot, factor, dst);
-			
-			if (x == x2)
+		if (alpha_plot && len > 1e-4)
+		{
+			if (thickness <= 1)
+			{
+				/* Crisp 1px Xiaolin Wu anti-aliased hairline */
+				if (adx >= ady)
+				{
+					int sx = (x1 <= x2) ? x1 : x2;
+					int ex = (x1 <= x2) ? x2 : x1;
+					double y_cur = (x1 <= x2) ? (double)y1 : (double)y2;
+					double slope = (x1 <= x2) ? (dy / dx) : (-dy / -dx);
+					int ix;
+					for (ix = sx; ix <= ex; ++ix)
+					{
+						int iy = (int)floor (y_cur);
+						double f = y_cur - (double)iy;
+						int a0 = (int)((1.0 - f) * (double)base_a + 0.5);
+						int a1 = (int)(f * (double)base_a + 0.5);
+						if (ix >= cx0 && ix <= cx1)
+						{
+							if (a0 > 0 && iy >= cy0 && iy <= cy1)
+								alpha_plot (dst, ix, iy, color, a0);
+							if (a1 > 0 && iy + 1 >= cy0 && iy + 1 <= cy1)
+								alpha_plot (dst, ix, iy + 1, color, a1);
+						}
+						y_cur += slope;
+					}
+				}
+				else
+				{
+					int sy = (y1 <= y2) ? y1 : y2;
+					int ey = (y1 <= y2) ? y2 : y1;
+					double x_cur = (y1 <= y2) ? (double)x1 : (double)x2;
+					double slope = (y1 <= y2) ? (dx / dy) : (-dx / -dy);
+					int iy;
+					for (iy = sy; iy <= ey; ++iy)
+					{
+						int ix = (int)floor (x_cur);
+						double f = x_cur - (double)ix;
+						int a0 = (int)((1.0 - f) * (double)base_a + 0.5);
+						int a1 = (int)(f * (double)base_a + 0.5);
+						if (iy >= cy0 && iy <= cy1)
+						{
+							if (a0 > 0 && ix >= cx0 && ix <= cx1)
+								alpha_plot (dst, ix, iy, color, a0);
+							if (a1 > 0 && ix + 1 >= cx0 && ix + 1 <= cx1)
+								alpha_plot (dst, ix + 1, iy, color, a1);
+						}
+						x_cur += slope;
+					}
+				}
 				return;
-			if (d >= 0) {
-				y += sy;
-				d -= ax;
 			}
-			x += sx;
-			d += ay;
+			else
+			{
+				/* Smooth centered anti-aliased line of width `thickness` */
+				double half_w = 0.5 * (double)thickness;
+				double inv_len = 1.0 / len;
+				double nx = -dy * inv_len;
+				double ny =  dx * inv_len;
+				int pad = (int)ceil (half_w + 1.0);
+				if (adx >= ady)
+				{
+					int sx = (x1 <= x2) ? x1 : x2;
+					int ex = (x1 <= x2) ? x2 : x1;
+					double y_cur = (x1 <= x2) ? (double)y1 : (double)y2;
+					double slope = (x1 <= x2) ? (dy / dx) : (-dy / -dx);
+					int ix, oy;
+					for (ix = sx; ix <= ex; ++ix)
+					{
+						int iy_c = (int)floor (y_cur + 0.5);
+						for (oy = -pad; oy <= pad; ++oy)
+						{
+							int py = iy_c + oy;
+							double dist, cov;
+							if (ix < cx0 || ix > cx1 || py < cy0 || py > cy1)
+								continue;
+							dist = fabs ((double)(ix - x1) * nx + (double)(py - y1) * ny);
+							cov = half_w + 0.5 - dist;
+							if (cov > 0.0)
+							{
+								int a;
+								if (cov > 1.0) cov = 1.0;
+								a = (int)(cov * (double)base_a + 0.5);
+								if (a > 0)
+									alpha_plot (dst, ix, py, color, a);
+							}
+						}
+						y_cur += slope;
+					}
+				}
+				else
+				{
+					int sy = (y1 <= y2) ? y1 : y2;
+					int ey = (y1 <= y2) ? y2 : y1;
+					double x_cur = (y1 <= y2) ? (double)x1 : (double)x2;
+					double slope = (y1 <= y2) ? (dx / dy) : (-dx / -dy);
+					int iy, ox;
+					for (iy = sy; iy <= ey; ++iy)
+					{
+						int ix_c = (int)floor (x_cur + 0.5);
+						for (ox = -pad; ox <= pad; ++ox)
+						{
+							int px = ix_c + ox;
+							double dist, cov;
+							if (px < cx0 || px > cx1 || iy < cy0 || iy > cy1)
+								continue;
+							dist = fabs ((double)(px - x1) * nx + (double)(iy - y1) * ny);
+							cov = half_w + 0.5 - dist;
+							if (cov > 0.0)
+							{
+								int a;
+								if (cov > 1.0) cov = 1.0;
+								a = (int)(cov * (double)base_a + 0.5);
+								if (a > 0)
+									alpha_plot (dst, px, iy, color, a);
+							}
+						}
+						x_cur += slope;
+					}
+				}
+				return;
+			}
 		}
-	} 
-	else 
-	{
-		d = ax - (ay >> 1);
-		for (;;) 
-		{
-			clip_r.x = x;
-			clip_r.y = y;
+	}
 
-			fillrect_prim (clip_r, color, plot, factor, dst);
-			
-			if (y == y2)
-				return;
-			if (d >= 0) {
+	/* Fallback for non-32bpp or RGBA surfaces */
+	{
+		int d, x, y, ax, ay, sx, sy, dx, dy;
+		clip_r.w = clip_r.h = thickness;
+
+		dx = x2-x1;
+		ax = ((dx < 0) ? -dx : dx) << 1;
+		sx = (dx < 0) ? -1 : 1;
+		dy = y2-y1;
+		ay = ((dy < 0) ? -dy : dy) << 1;
+		sy = (dy < 0) ? -1 : 1;
+
+		x = x1;
+		y = y1;
+		if (ax > ay) 
+		{
+			d = ay - (ax >> 1);
+			for (;;) 
+			{
+				clip_r.x = x;
+				clip_r.y = y;
+
+				fillrect_prim (clip_r, color, plot, factor, dst);
+				
+				if (x == x2)
+					return;
+				if (d >= 0) {
+					y += sy;
+					d -= ax;
+				}
 				x += sx;
-				d -= ay;
+				d += ay;
 			}
-			y += sy;
-			d += ax;
+		} 
+		else 
+		{
+			d = ax - (ay >> 1);
+			for (;;) 
+			{
+				clip_r.x = x;
+				clip_r.y = y;
+
+				fillrect_prim (clip_r, color, plot, factor, dst);
+				
+				if (y == y2)
+					return;
+				if (d >= 0) {
+					x += sx;
+					d -= ay;
+				}
+				y += sy;
+				d += ax;
+			}
 		}
 	}
 }

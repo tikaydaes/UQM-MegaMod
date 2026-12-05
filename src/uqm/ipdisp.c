@@ -28,7 +28,10 @@
 #include "encount.h"
 #include "planets/solarsys.h"
 		// for EncounterGroup, EncounterRace
+#include "planets/orbital_sim.h"
+#include "planets/orbital_view.h"
 #include "libs/mathlib.h"
+#include <math.h>
 #include "nameref.h"
 #include "ships/slylandr/resinst.h"
 #include "setup.h"
@@ -184,6 +187,232 @@ FRAME Xform = NULL_RESOURCE;
 FRAME Ywing = NULL_RESOURCE;
 
 static void
+ip_group_preprocess_orbital (ELEMENT *EPtr)
+{
+	IP_GROUP *GroupPtr;
+	ORBITAL_SHIP *npc;
+	BYTE task;
+	int sx, sy;
+	double init_x, init_y, race_scale;
+	double dist_to_player;
+
+	EPtr->state_flags &= ~(DISAPPEARING | NONSOLID);
+	++EPtr->life_span;
+
+	GetElementStarShip (EPtr, &GroupPtr);
+
+	/* Keep all groups in unified 2D solar space (scaled to expanded OU system) */
+	if (GroupPtr->sys_loc != 0)
+	{
+		POINT p_loc = planetOuterLocation (GroupPtr->sys_loc - 1);
+		init_x = ((double)p_loc.x + (double)GroupPtr->loc.x * 0.04) * ORBITAL_WORLD_SCALE;
+		init_y = ((double)p_loc.y + (double)GroupPtr->loc.y * 0.04) * ORBITAL_WORLD_SCALE;
+		GroupPtr->sys_loc = 0;
+	}
+	else
+	{
+		init_x = (double)GroupPtr->loc.x * ORBITAL_WORLD_SCALE;
+		init_y = (double)GroupPtr->loc.y * ORBITAL_WORLD_SCALE;
+	}
+
+	race_scale = (double)RaceIPSpeed (GroupPtr->race_id) / 80.0;
+	npc = Orbital_GetOrCreateNpc (GroupPtr, init_x, init_y, race_scale);
+	if (!npc)
+	{
+		SetPrimType (&DisplayArray[EPtr->PrimIndex], NO_PRIM);
+		EPtr->state_flags |= NONSOLID | CHANGING;
+		return;
+	}
+
+	OrbitalView_WorldToScreen (npc->x, npc->y, &sx, &sy);
+	EPtr->current.location.x = DISPLAY_TO_WORLD (sx)
+			+ (COORD)(LOG_SPACE_WIDTH >> 1)
+			- (LOG_SPACE_WIDTH >> (MAX_REDUCTION + 1));
+	EPtr->current.location.y = DISPLAY_TO_WORLD (sy)
+			+ (COORD)(LOG_SPACE_HEIGHT >> 1)
+			- (LOG_SPACE_HEIGHT >> (MAX_REDUCTION + 1));
+	InitIntersectStartPoint (EPtr);
+
+	/* Preserve vanilla UQM fleet events & triggers */
+	if ((GET_GAME_STATE (KOHR_AH_FRENZY)
+			&& CheckAlliance (GroupPtr->race_id) == DEAD_GUY)
+			|| (Ilwrath_GTFO == 1 && GroupPtr->race_id == ILWRATH_SHIP))
+	{
+		Ilwrath_GTFO = 0;
+		NotifyOthers (GroupPtr->race_id, IPNL_FLEE);
+	}
+	if (Ilwrath_GTFO == 2 && GroupPtr->race_id == ILWRATH_SHIP)
+	{
+		Ilwrath_GTFO = 0;
+		NotifyOthers (ILWRATH_SHIP, IPNL_INTERCEPT_PLAYER);
+	}
+	if (ShipGTFO)
+	{
+		ShipGTFO = false;
+		NotifyOthers (GroupPtr->race_id, IPNL_FLEE);
+	}
+
+	task = GroupPtr->task;
+
+	if ((task & REFORM_GROUP) && --GroupPtr->group_counter == 0)
+	{
+		task &= ~REFORM_GROUP;
+		GroupPtr->task = task;
+		if ((task & ~IGNORE_FLAGSHIP) != EXPLORE)
+			GroupPtr->group_counter = 0;
+		else
+			GroupPtr->group_counter = ((COUNT)TFB_Random ()
+					% MAX_REVOLUTIONS) << FACING_SHIFT;
+	}
+
+	if ((task & ~(IGNORE_FLAGSHIP | REFORM_GROUP)) == FLEE
+			&& (task & IGNORE_FLAGSHIP))
+	{
+		EPtr->state_flags |= NONSOLID;
+	}
+
+	/* Detection check (same logic as vanilla UQM) */
+	dist_to_player = hypot (
+			OrbitalSys.flagship.x - npc->x,
+			OrbitalSys.flagship.y - npc->y);
+	if (!(task & (IGNORE_FLAGSHIP | REFORM_GROUP)))
+	{
+		if (GroupPtr->dest_loc != IPNL_INTERCEPT_PLAYER || task == FLEE)
+		{
+			double detect_dist = 1350.0 * ORBITAL_WORLD_SCALE;
+			if (EXTENDED && CheckAlliance (GroupPtr->race_id) == GOOD_GUY)
+				detect_dist = 0.0;
+			if (GroupPtr->race_id == URQUAN_DRONE_SHIP)
+				detect_dist *= 1.8;
+
+			if (dist_to_player < detect_dist)
+			{
+				NotifyOthers (GroupPtr->race_id, IPNL_INTERCEPT_PLAYER);
+				task = GroupPtr->task;
+			}
+		}
+	}
+
+	/* Step alien ship using the exact same Newtonian autopilot & physics rules as Flagship */
+	{
+		BYTE base_task = (BYTE)(task & ~(IGNORE_FLAGSHIP | REFORM_GROUP));
+
+		if (task & REFORM_GROUP)
+		{
+			/* Coast/stabilize while reforming */
+			Orbital_StepNpcInterceptPoint (npc, npc->x, npc->y, 0.0, 0.0, 1.0 / 30.0);
+			EPtr->state_flags |= NONSOLID;
+		}
+		else if (base_task == FLEE)
+		{
+			Orbital_StepNpcFlee (npc, 1.0 / 30.0);
+			if (hypot (npc->x, npc->y) > ORBITAL_SYSTEM_RADIUS * 1.05)
+			{
+				EPtr->life_span = 0;
+				EPtr->state_flags |= DISAPPEARING | NONSOLID;
+				GroupPtr->in_system = 0;
+				return;
+			}
+		}
+		else if (GroupPtr->dest_loc == IPNL_INTERCEPT_PLAYER)
+		{
+			Orbital_StepNpcInterceptPoint (npc,
+					OrbitalSys.flagship.x, OrbitalSys.flagship.y,
+					OrbitalSys.flagship.vx, OrbitalSys.flagship.vy,
+					1.0 / 30.0);
+		}
+		else
+		{
+			int planet_idx = (GroupPtr->dest_loc > 0) ? (int)(GroupPtr->dest_loc - 1) : 0;
+			int body_idx = Orbital_FindBodyByPlanetMoon (planet_idx, -1);
+
+			if (body_idx >= 1)
+			{
+				Orbital_StepNpcTowardBody (npc, body_idx, 1.0 / 30.0);
+
+				if (base_task == EXPLORE
+						&& npc->mode == ORBITAL_MODE_ORBIT_LOCK
+						&& npc->orbit_lock_body == body_idx)
+				{
+					if (GroupPtr->group_counter > 0)
+						--GroupPtr->group_counter;
+					else if (pSolarSysState->SunDesc[0].NumPlanets > 1)
+					{
+						BYTE next_loc = (BYTE)(((COUNT)TFB_Random ()
+								% pSolarSysState->SunDesc[0].NumPlanets) + 1);
+						if (next_loc != GroupPtr->dest_loc)
+						{
+							GroupPtr->dest_loc = next_loc;
+							GroupPtr->group_counter = ((COUNT)TFB_Random ()
+									% MAX_REVOLUTIONS) << FACING_SHIFT;
+						}
+					}
+				}
+			}
+			else
+			{
+				Orbital_StepNpcFlee (npc, 1.0 / 30.0);
+			}
+		}
+	}
+
+	/* Sync back to legacy IP_GROUP coordinates & screen collision box */
+	{
+		double lx = npc->x / ORBITAL_WORLD_SCALE;
+		double ly = npc->y / ORBITAL_WORLD_SCALE;
+		if (lx < -MAX_ZOOM_RADIUS) lx = -MAX_ZOOM_RADIUS;
+		if (lx >  MAX_ZOOM_RADIUS) lx =  MAX_ZOOM_RADIUS;
+		if (ly < -MAX_ZOOM_RADIUS) ly = -MAX_ZOOM_RADIUS;
+		if (ly >  MAX_ZOOM_RADIUS) ly =  MAX_ZOOM_RADIUS;
+		GroupPtr->loc.x = (COORD)lx;
+		GroupPtr->loc.y = (COORD)ly;
+	}
+	DisplayArray[EPtr->PrimIndex].Object.Point = GroupPtr->loc;
+
+	OrbitalView_WorldToScreen (npc->x, npc->y, &sx, &sy);
+	EPtr->next.location.x = DISPLAY_TO_WORLD (sx)
+			+ (COORD)(LOG_SPACE_WIDTH >> 1)
+			- (LOG_SPACE_WIDTH >> (MAX_REDUCTION + 1));
+	EPtr->next.location.y = DISPLAY_TO_WORLD (sy)
+			+ (COORD)(LOG_SPACE_HEIGHT >> 1)
+			- (LOG_SPACE_HEIGHT >> (MAX_REDUCTION + 1));
+
+	/* Update real rotated / tumbling UQM species icon frame for OrbitalView */
+	{
+		FRAME icon_frame = EPtr->current.image.frame;
+
+		if ((GroupPtr->flags & IS_PROBE) && EPtr->current.image.frame)
+		{
+			EPtr->next.image.frame = IncFrameIndex (EPtr->current.image.frame);
+			icon_frame = EPtr->next.image.frame;
+		}
+		else if ((GroupPtr->flags & ROTATES) && EPtr->current.image.farray
+				&& EPtr->current.image.farray[0]
+				&& GetFrameCount (EPtr->current.image.farray[0]) >= 18)
+		{
+			double norm_ang = npc->heading + M_PI / 2.0;
+			int facing;
+			while (norm_ang < 0.0) norm_ang += 2.0 * M_PI;
+			while (norm_ang >= 2.0 * M_PI) norm_ang -= 2.0 * M_PI;
+			facing = (int)floor ((norm_ang / (2.0 * M_PI)) * 16.0 + 0.5) & 15;
+			icon_frame = SetAbsFrameIndex (EPtr->current.image.farray[0], 2 + facing);
+			EPtr->next.image.frame = icon_frame;
+		}
+		Orbital_SetNpcIcon (GroupPtr, icon_frame, (BOOLEAN)((GroupPtr->flags & IS_PROBE) != 0));
+	}
+
+	/* Keep collision active when near viewport, but let OrbitalView draw the species icon */
+	SetPrimType (&DisplayArray[EPtr->PrimIndex], NO_PRIM);
+	if (sx < -32 || sx > SIS_SCREEN_WIDTH + 32
+			|| sy < -32 || sy > SIS_SCREEN_HEIGHT + 32)
+	{
+		EPtr->state_flags |= NONSOLID;
+	}
+
+	EPtr->state_flags |= CHANGING;
+}
+
+static void
 ip_group_preprocess (ELEMENT *ElementPtr)
 {
 #define TRACK_WAIT 5
@@ -194,6 +423,12 @@ ip_group_preprocess (ELEMENT *ElementPtr)
 	SIZE vdx, vdy;
 	ELEMENT *EPtr;
 	IP_GROUP *GroupPtr;
+
+	if (optOrbitalMechanics && OrbitalSys.initialized)
+	{
+		ip_group_preprocess_orbital (ElementPtr);
+		return;
+	}
 
 	EPtr = ElementPtr;
 	EPtr->state_flags &= ~(DISAPPEARING | NONSOLID); // "I'm not quite dead"
@@ -827,7 +1062,7 @@ spawn_ip_group (IP_GROUP *GroupPtr)
 				}
 			}
 		}
-		if (optShipDirectionIP && GroupPtr->flags & IS_PROBE)
+		if ((optShipDirectionIP || optOrbitalMechanics) && GroupPtr->flags & IS_PROBE)
 		{
 			GroupPtr->melee_icon =
 					CaptureDrawable (
@@ -873,6 +1108,43 @@ spawn_ip_group (IP_GROUP *GroupPtr)
 static void
 flag_ship_preprocess (ELEMENT *ElementPtr)
 {
+	if (optOrbitalMechanics && OrbitalSys.initialized)
+	{
+		int sx, sy;
+		BYTE ec;
+
+		OrbitalView_WorldToScreen (OrbitalSys.flagship.x, OrbitalSys.flagship.y, &sx, &sy);
+		ElementPtr->current.location.x = DISPLAY_TO_WORLD (sx)
+				+ (COORD)(LOG_SPACE_WIDTH >> 1)
+				- (LOG_SPACE_WIDTH >> (MAX_REDUCTION + 1));
+		ElementPtr->current.location.y = DISPLAY_TO_WORLD (sy)
+				+ (COORD)(LOG_SPACE_HEIGHT >> 1)
+				- (LOG_SPACE_HEIGHT >> (MAX_REDUCTION + 1));
+		InitIntersectStartPoint (ElementPtr);
+
+		ElementPtr->next.location = ElementPtr->current.location;
+		GLOBAL (ShipStamp.origin.x) = (COORD)sx;
+		GLOBAL (ShipStamp.origin.y) = (COORD)sy;
+		ElementPtr->next.image.frame = GLOBAL (ShipStamp.frame);
+		ElementPtr->sys_loc = 0;
+
+		if (ElementPtr->state_flags & NONSOLID)
+			ElementPtr->state_flags &= ~NONSOLID;
+
+		if ((ec = GET_GAME_STATE (ESCAPE_COUNTER))
+				&& !(GLOBAL (CurrentActivity) & START_ENCOUNTER))
+		{
+			ElementPtr->state_flags |= NONSOLID;
+			--ec;
+			SET_GAME_STATE (ESCAPE_COUNTER, ec);
+		}
+
+		/* OrbitalView renders our smooth 360° procedural vector Flagship */
+		SetPrimType (&DisplayArray[ElementPtr->PrimIndex], NO_PRIM);
+		ElementPtr->state_flags |= CHANGING;
+		return;
+	}
+
 	if (--ElementPtr->thrust_wait == 0)
 		/* juggle list after flagship */
 	{

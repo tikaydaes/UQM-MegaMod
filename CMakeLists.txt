@@ -13,7 +13,11 @@ set (CMAKE_CXX_STANDARD_REQUIRED ON)
 message (STATUS "CMAKE_BUILD_TYPE: ${CMAKE_BUILD_TYPE}")
 
 set (CMAKE_C_FLAGS_DEBUG "-g -Og -Wall -DDEBUG -Wno-comment -Wformat-security")
-set (CMAKE_C_FLAGS_RELEASE "-O2 -s -DNDEBUG")
+if (APPLE)
+	set (CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
+else ()
+	set (CMAKE_C_FLAGS_RELEASE "-O2 -s -DNDEBUG")
+endif ()
 set (COMMON_C_FLAGS "")
 
 set (CXX_EXTRA_FLAGS "-fno-rtti" "-fno-exceptions" "-nostdinc++")
@@ -184,7 +188,7 @@ check_type ("_Bool"   HAVE__BOOL)
 #        header ↓   save to var ↓
 check_include ("regex.h" HAVE_REGEX_H)
 
-if (NOT HAVE_ACOS)
+if (NOT HAVE_ACOS OR IS_LINUX)
 	find_library (MATH_LIBRARY m)
 	if (MATH_LIBRARY)
 		set (EXTRA_LIBS ${EXTRA_LIBS} ${MATH_LIBRARY})
@@ -441,6 +445,15 @@ endif ()
 if (ANDROID)
 	list (APPEND UQM_LINK_LIBRARIES log)
 endif ()
+
+target_link_directories (UrQuanMasters PRIVATE
+		${SDL2_LIBRARY_DIRS}
+		${PNG_LIBRARY_DIRS}
+		${OGG_LIBRARY_DIRS}
+		${VORBIS_LIBRARY_DIRS}
+		${VORBISFILE_LIBRARY_DIRS}
+		${ZLIB_LIBRARY_DIRS}
+)
 
 target_link_libraries (UrQuanMasters ${UQM_LINK_LIBRARIES})
 

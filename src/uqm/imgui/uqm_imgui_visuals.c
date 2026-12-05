@@ -165,6 +165,20 @@ void draw_visual_menu (void)
 			RedrawSolarSys = TRUE;
 	}
 
+	// Realistic Orbital Mechanics
+	if (UQM_ImGui_CheckBox ("Orbital Mechanics",
+			&optOrbitalMechanics, "mm.orbitalMechanics", false))
+	{
+		if (playerInSolarSystem ())
+		{
+			LockGameClock ();
+			SetGameClockRate (optOrbitalMechanics
+					? ORBITAL_IP_CLOCK_RATE : INTERPLANETARY_CLOCK_RATE);
+			UnlockGameClock ();
+			RedrawSolarSys = TRUE;
+		}
+	}
+
 	// Textured Planets
 	if (UQM_ImGui_CheckBox (ImStr (ENH_VIS_STR_BASE + 15), &optTexturedPlanets,
 			"mm.texturedPlanets", false))

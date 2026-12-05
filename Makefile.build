@@ -63,21 +63,21 @@ $(OBJDIR)%.rc.o: $(BUILD_ROOT)%.rc
 	fi
 	$(call act,act_windres,WINDRES,$@)
 
-%.c.o:
+$(OBJDIR)%.c.o: $(BUILD_ROOT)%.c
 	@DIR=$(dir $@); \
 	if [ ! -d $$DIR ]; then \
 		mkdir -p "$$DIR"; \
 	fi
 	$(call act,act_cc,CC     ,$@)
 
-%.cpp.o:
+$(OBJDIR)%.cpp.o: $(BUILD_ROOT)%.cpp
 	@DIR=$(dir $@); \
 	if [ ! -d $$DIR ]; then \
 		mkdir -p "$$DIR"; \
 	fi
 	$(call act,act_cxx,CXX    ,$@)
 
-%.m.o:
+$(OBJDIR)%.m.o: $(BUILD_ROOT)%.m
 	@DIR=$(dir $@); \
 	if [ ! -d $$DIR ]; then \
 		mkdir -p "$$DIR"; \

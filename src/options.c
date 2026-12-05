@@ -79,6 +79,7 @@ OPT_ENABLABLE optSkipIntro;
 OPT_ENABLABLE optMainMenuMusic;
 OPT_ENABLABLE optNebulae;
 OPT_ENABLABLE optOrbitingPlanets;
+OPT_ENABLABLE optOrbitalMechanics;
 OPT_ENABLABLE optTexturedPlanets;
 int optDateFormat;
 OPT_ENABLABLE optInfiniteFuel;

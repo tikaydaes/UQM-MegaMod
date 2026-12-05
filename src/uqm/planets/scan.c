@@ -19,6 +19,7 @@
 #include "lander.h"
 #include "lifeform.h"
 #include "scan.h"
+#include "orbital_sim.h"
 #include "../build.h"
 #include "../colors.h"
 #include "../cons_res.h"
@@ -1421,6 +1422,12 @@ DoScan (MENU_STATE *pMS)
 	
 	if (GLOBAL (CurrentActivity) & (CHECK_ABORT | CHECK_LOAD))
 		return FALSE;
+
+	if (optOrbitalMechanics && PulsedInputState.menu[KEY_MENU_NEXT])
+	{
+		OrbitalSys.exit_orbit_and_cycle = TRUE;
+		return FALSE;
+	}
 
 	if (cancel || (select && pMS->CurState == EXIT_SCAN))
 	{
