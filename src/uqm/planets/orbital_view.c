@@ -220,10 +220,15 @@ drawClippedLine (double ax, double ay, double bx, double by,
 {
 	double xmin = (double)x0, ymin = (double)y0;
 	double xmax = (double)x1, ymax = (double)y1;
-	int c0 = outcode (ax, ay, xmin, ymin, xmax, ymax);
-	int c1 = outcode (bx, by, xmin, ymin, xmax, ymax);
+	int c0, c1, guard;
 
-	for (;;)
+	if (!isfinite (ax) || !isfinite (ay) || !isfinite (bx) || !isfinite (by))
+		return;
+
+	c0 = outcode (ax, ay, xmin, ymin, xmax, ymax);
+	c1 = outcode (bx, by, xmin, ymin, xmax, ymax);
+
+	for (guard = 0; guard < 16; ++guard)
 	{
 		if (!(c0 | c1))
 		{
@@ -492,7 +497,7 @@ drawClippedCircle (double cx, double cy, double r,
 static void
 drawClippedDisc (double cx, double cy, double r, int x0, int y0, int x1, int y1)
 {
-	int iy_start, iy_end, iy;
+	int iy_start, iy_end, iy, step_y;
 
 	if (r < 0.75)
 	{
@@ -514,8 +519,9 @@ drawClippedDisc (double cx, double cy, double r, int x0, int y0, int x1, int y1)
 	iy_end = (int)floor (cy + r);
 	if (iy_start < y0) iy_start = y0;
 	if (iy_end > y1) iy_end = y1;
+	step_y = (r > 240.0) ? 3 : ((r > 120.0) ? 2 : 1);
 
-	for (iy = iy_start; iy <= iy_end; ++iy)
+	for (iy = iy_start; iy <= iy_end; iy += step_y)
 	{
 		double dy = (double)iy - cy;
 		double span_sq = r * r - dy * dy;
@@ -532,10 +538,11 @@ drawClippedDisc (double cx, double cy, double r, int x0, int y0, int x1, int y1)
 		if (rx >= lx)
 		{
 			RECT bar;
+			int bh = (iy + step_y - 1 <= iy_end) ? step_y : (iy_end - iy + 1);
 			bar.corner.x = (COORD)lx;
 			bar.corner.y = (COORD)iy;
 			bar.extent.width = (COORD)(rx - lx + 1);
-			bar.extent.height = 1;
+			bar.extent.height = (COORD)bh;
 			DrawFilledRectangle (&bar);
 		}
 	}
@@ -550,7 +557,7 @@ drawDirectionalShadowAndEclipse (const ORBITAL_BODY *b,
 	int w = SIS_SCREEN_WIDTH - 1;
 	int h = SIS_SCREEN_HEIGHT - 1;
 	int iy_start, iy_end, iy;
-	int step_y = (r_px > 48.0) ? 2 : 1;
+	int step_y = (r_px > 120.0) ? 4 : ((r_px > 48.0) ? 2 : 1);
 	double dist_sun = hypot (b->x, b->y);
 	double sun_ux = (dist_sun > 1.0) ? (-b->x / dist_sun) : 1.0;
 	double sun_uy = (dist_sun > 1.0) ? (-b->y / dist_sun) : 0.0;
@@ -661,43 +668,51 @@ drawDirectionalShadowAndEclipse (const ORBITAL_BODY *b,
 			}
 		}
 
-		/* 2. Planetary Lunar Eclipse Shadow Cone cast onto this moon */
-		if (check_eclipse)
+		/* 2. Planetary Lunar Eclipse Shadow Cone cast onto this moon
+		 * Solved analytically into at most 3 horizontal scanline bands per row
+		 * (O(r_px) DCQ commands instead of O(r_px^2) per-cell rectangles!). */
+		if (check_eclipse && scale > 1e-6)
 		{
-			/* Sample horizontal spans in world coordinates against parent's shadow cylinder */
+			static const double e_rad_mul[3] = { 1.12, 1.01, 0.90 };
+			static const BYTE e_alphas[3]    = { 60,   76,   116 };
 			double wy = b->y + dy / scale;
-			int chunk = (r_px > 24.0) ? 2 : 1;
-			int ix;
+			double c_perp = (b->x - p_x) * sh_px + (wy - p_y) * sh_py;
+			int eband;
 
-			for (ix = lx; ix <= rx; ix += chunk)
+			for (eband = 0; eband < 3; ++eband)
 			{
-				double wx = b->x + ((double)ix - (double)bx) / scale;
-				double perp = fabs ((wx - p_x) * sh_px + (wy - p_y) * sh_py);
-				if (perp < p_rad * 1.12)
-				{
-					/* Umbra (deep reddish-dark eclipse) inside p_rad, soft penumbra outside */
-					BYTE e_alpha;
-					if (perp < p_rad * 0.90)
-						e_alpha = 188;
-					else
-					{
-						double t = 1.0 - (perp - p_rad * 0.90) / (p_rad * 0.22);
-						if (t < 0.0) t = 0.0;
-						e_alpha = (BYTE)(t * 188.0);
-					}
+				double rad_lim = p_rad * e_rad_mul[eband];
+				int ex0 = lx, ex1 = rx;
 
-					if (e_alpha > 12)
-					{
-						RECT cell;
-						SetContextForeGroundColor (BUILD_COLOR_RGBA (0x14, 0x04, 0x08, e_alpha));
-						cell.corner.x = (COORD)ix;
-						cell.corner.y = (COORD)iy;
-						cell.extent.width = (COORD)(ix + chunk <= rx ? chunk : (rx - ix + 1));
-						cell.extent.height = (COORD)step_y;
-						if (cell.corner.y + cell.extent.height > SIS_SCREEN_HEIGHT)
-							cell.extent.height = (COORD)(SIS_SCREEN_HEIGHT - cell.corner.y);
-						DrawFilledRectangle (&cell);
-					}
+				if (fabs (sh_px) < 1e-4)
+				{
+					if (fabs (c_perp) >= rad_lim)
+						continue;
+				}
+				else
+				{
+					double u0 = (-rad_lim - c_perp) / sh_px;
+					double u1 = ( rad_lim - c_perp) / sh_px;
+					double u_lo = (u0 < u1) ? u0 : u1;
+					double u_hi = (u0 > u1) ? u0 : u1;
+					int i_lo = (int)ceil ((double)bx + u_lo * scale);
+					int i_hi = (int)floor ((double)bx + u_hi * scale);
+					if (i_lo > ex0) ex0 = i_lo;
+					if (i_hi < ex1) ex1 = i_hi;
+				}
+
+				if (ex1 >= ex0)
+				{
+					RECT ebar;
+					SetContextForeGroundColor (
+							BUILD_COLOR_RGBA (0x14, 0x04, 0x08, e_alphas[eband]));
+					ebar.corner.x = (COORD)ex0;
+					ebar.corner.y = (COORD)iy;
+					ebar.extent.width = (COORD)(ex1 - ex0 + 1);
+					ebar.extent.height = (COORD)step_y;
+					if (ebar.corner.y + ebar.extent.height > SIS_SCREEN_HEIGHT)
+						ebar.extent.height = (COORD)(SIS_SCREEN_HEIGHT - ebar.corner.y);
+					DrawFilledRectangle (&ebar);
 				}
 			}
 		}
