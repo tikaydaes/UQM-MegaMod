@@ -164,18 +164,22 @@ jobs:
   build-flatpak:
     name: Linux Flatpak Bundle
     runs-on: ubuntu-latest
-    container:
-      image: bilelmoussaoui/flatpak-github-actions:freedesktop-24.08
-      options: --privileged
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Flatpak & Freedesktop 25.08 Runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
+
       - name: Build Flatpak Bundle
-        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        with:
-          bundle: uqm-megamod-orbital.flatpak
-          manifest-path: packaging/flatpak/dev.tikaydaes.UQMMegaMod.yml
-          cache-key: flatpak-builder-${{ github.sha }}
+        run: |
+          flatpak-builder --user --force-clean --default-branch=master \
+            --repo=repo flatpak_app packaging/flatpak/dev.tikaydaes.UQMMegaMod.yml
+          flatpak build-bundle repo uqm-megamod-orbital.flatpak \
+            dev.tikaydaes.UQMMegaMod master
 
       - name: Upload Flatpak Artifact
         uses: actions/upload-artifact@v4
