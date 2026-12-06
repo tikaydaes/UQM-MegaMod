@@ -24,6 +24,7 @@ modules:
       - install -Dm755 build-flatpak/UrQuanMasters /app/lib/uqm/UrQuanMasters
       - install -Dm755 packaging/flatpak/uqm-megamod-flatpak.sh /app/bin/uqm-megamod-flatpak
       - install -Dm644 content/version /app/share/uqm-megamod/content/version
+      - '[ -f content/packages/mm-0.8.6-content.uqm ] && install -Dm644 content/packages/mm-0.8.6-content.uqm /app/share/uqm-megamod/content/packages/mm-0.8.6-content.uqm || true'
       - install -Dm644 src/res/megamod.png /app/share/icons/hicolor/256x256/apps/dev.tikaydaes.UQMMegaMod.png
       - install -Dm644 packaging/flatpak/dev.tikaydaes.UQMMegaMod.desktop /app/share/applications/dev.tikaydaes.UQMMegaMod.desktop
       - install -Dm644 packaging/flatpak/dev.tikaydaes.UQMMegaMod.metainfo.xml /app/share/metainfo/dev.tikaydaes.UQMMegaMod.metainfo.xml

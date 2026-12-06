@@ -1,25 +1,27 @@
 # Maintainer: TikayDaes <tikaydaes@users.noreply.github.com>
-# Based on the AUR uqm-megamod PKGBUILD by Ville Aakko & Victor Savcenco
+# Drop-in replacement for the AUR uqm-megamod package by Ville Aakko & Victor Savcenco
 
 pkgname=uqm-megamod-orbital-git
 _pkgname=uqm-megamod
-pkgver=0.8.4.r1.g0000000
+_basever=0.8.6
+pkgver=0.8.6.r1.g0000000
 pkgrel=1
-pkgdesc="The Ur-Quan Masters MegaMod with Precursor Orbital Mechanics (Newtonian gravity, HD vector Flagship, autopilot & orbit assist)"
+pkgdesc="The Ur-Quan Masters MegaMod with Precursor Orbital Mechanics (Newtonian gravity, HD vector Flagship, Lambert/MGA autopilot & orbit assist)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/tikaydaes/UQM-MegaMod"
 license=('GPL-2.0-or-later')
 options=('!debug')
 
-provides=("uqm-megamod=0.8.4")
+provides=("uqm-megamod=${_basever}")
 conflicts=("uqm-megamod")
 
-makedepends=('git' 'pkgconf' 'lua52')
+makedepends=('git' 'pkgconf' 'lua' 'zip')
 depends=('libogg' 'libpng' 'libvorbis' 'libgl' 'sdl2' 'zlib' 'glu' 'libmikmod' 'lua52' 'uqm-megamod-data')
 optdepends=(
   'uqm-megamod-addon-hd: For HD assets'
   'uqm-megamod-addon-classic-hd: For Classic HD-mod styled textures'
   'uqm-megamod-addon-3do: For 3DO content (voice, music and videos)'
+  'uqm-megamod-addon-dos: For DOS mode addon'
   'uqm-megamod-addon-sol-textures: For improved textures for the planets in the Sol System'
   'uqm-megamod-addon-vols-remix: For a remix pack by Volasaurus'
 )
@@ -42,7 +44,7 @@ sha256sums=(
 
 pkgver() {
   cd "${srcdir}/UQM-MegaMod"
-  printf "0.8.4.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+  printf "%s.r%s.g%s" "${_basever}" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 prepare() {
@@ -60,6 +62,18 @@ build() {
   LDFLAGS+=" $(pkgconf --libs lua52) $(pkgconf --libs libmikmod) -lm"
   cd "${srcdir}/UQM-MegaMod"
   ./build.sh uqm -j"$(nproc)"
+
+  # Build matching 0.8.6 base content pack (without colliding with uqm-megamod-data's 0.8.4 pack)
+  if [ -f "${startdir}/mm-${_basever}-content.uqm" ]; then
+    cp "${startdir}/mm-${_basever}-content.uqm" "${srcdir}/mm-${_basever}-content.uqm"
+  elif [ ! -f "${srcdir}/mm-${_basever}-content.uqm" ]; then
+    rm -rf "${srcdir}/UQM-MegaMod-Content"
+    git clone --depth=1 --filter=blob:none --sparse \
+      https://github.com/JHGuitarFreak/UQM-MegaMod-Content.git \
+      "${srcdir}/UQM-MegaMod-Content"
+    git -C "${srcdir}/UQM-MegaMod-Content" sparse-checkout set base menu.key uqm.key uqm.rmp
+    (cd "${srcdir}/UQM-MegaMod-Content" && zip -r -X -q -n .ogg:.png "${srcdir}/mm-${_basever}-content.uqm" base menu.key uqm.key uqm.rmp)
+  fi
 }
 
 package() {
@@ -67,6 +81,7 @@ package() {
   install -Dm755 "${srcdir}/UQM-MegaMod/UrQuanMasters" "${pkgdir}/usr/lib/uqm/${_pkgname}"
   install -Dm644 "${srcdir}/${_pkgname}.desktop" "${pkgdir}/usr/share/applications/${_pkgname}.desktop"
   install -Dm644 "${srcdir}/UQM-MegaMod/src/res/megamod.png" "${pkgdir}/usr/share/pixmaps/${_pkgname}.png"
+  install -Dm644 "${srcdir}/mm-${_basever}-content.uqm" "${pkgdir}/usr/share/uqm-megamod/content/packages/mm-${_basever}-content.uqm"
 
   mkdir -p "${pkgdir}/usr/share/doc" "${pkgdir}/usr/share/licenses"
   cp -r "${srcdir}/UQM-MegaMod/doc" "${pkgdir}/usr/share/doc/${_pkgname}"

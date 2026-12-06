@@ -1,6 +1,6 @@
 pkgbase = uqm-megamod-orbital-git
-	pkgdesc = The Ur-Quan Masters MegaMod with Precursor Orbital Mechanics (Newtonian gravity, HD vector Flagship, autopilot & orbit assist)
-	pkgver = 0.8.4.r1.g0000000
+	pkgdesc = The Ur-Quan Masters MegaMod with Precursor Orbital Mechanics (Newtonian gravity, HD vector Flagship, Lambert/MGA autopilot & orbit assist)
+	pkgver = 0.8.6.r1.g0000000
 	pkgrel = 1
 	url = https://github.com/tikaydaes/UQM-MegaMod
 	arch = x86_64
@@ -8,7 +8,8 @@ pkgbase = uqm-megamod-orbital-git
 	license = GPL-2.0-or-later
 	makedepends = git
 	makedepends = pkgconf
-	makedepends = lua52
+	makedepends = lua
+	makedepends = zip
 	depends = libogg
 	depends = libpng
 	depends = libvorbis
@@ -22,9 +23,10 @@ pkgbase = uqm-megamod-orbital-git
 	optdepends = uqm-megamod-addon-hd: For HD assets
 	optdepends = uqm-megamod-addon-classic-hd: For Classic HD-mod styled textures
 	optdepends = uqm-megamod-addon-3do: For 3DO content (voice, music and videos)
+	optdepends = uqm-megamod-addon-dos: For DOS mode addon
 	optdepends = uqm-megamod-addon-sol-textures: For improved textures for the planets in the Sol System
 	optdepends = uqm-megamod-addon-vols-remix: For a remix pack by Volasaurus
-	provides = uqm-megamod=0.8.4
+	provides = uqm-megamod=0.8.6
 	conflicts = uqm-megamod
 	options = !debug
 	source = UQM-MegaMod::git+https://github.com/tikaydaes/UQM-MegaMod.git
