@@ -71,7 +71,7 @@ build() {
     git clone --depth=1 --filter=blob:none --sparse \
       https://github.com/JHGuitarFreak/UQM-MegaMod-Content.git \
       "${srcdir}/UQM-MegaMod-Content"
-    git -C "${srcdir}/UQM-MegaMod-Content" sparse-checkout set base menu.key uqm.key uqm.rmp
+    git -C "${srcdir}/UQM-MegaMod-Content" sparse-checkout set base
     (cd "${srcdir}/UQM-MegaMod-Content" && zip -r -X -q -n .ogg:.png "${srcdir}/mm-${_basever}-content.uqm" base menu.key uqm.key uqm.rmp)
   fi
 }

@@ -1,4 +1,46 @@
 
+# The Ur-Quan Masters MegaMod — Orbital Edition
+
+> This is a fork of [UQM-MegaMod](https://github.com/JHGuitarFreak/UQM-MegaMod) featuring an all-new, LLM-built **Precursor Orbital Mechanics** navigation mode that replaces the standard arcade in-system flight. Instead of gliding linearly across a flat map, you fly with real 2D multi-body Newtonian physics — thrusting across solar systems, swinging around gravity wells for slingshot assists, and establishing stable orbits around planets, moons, and starbases in order to scan, land, or interact.
+
+### What's New in Orbital Mode
+
+- **True 2D Multi-Body Newtonian Flight:** Continuous Velocity-Verlet integration across every star, planet, moon, and station on a 4× expanded solar-system scale (`32,768 OU` rim), with RPG thruster/turning-jet scaling from stripped `0/0` hulls up to maxed `11/8` Flagships.
+- **Stable Orbit Capture & Hands-Off Assist:** Match orbital speed to lock into a thruster-free circular orbit before entering planet/station menus, or coast toward a world for gentle hands-off orbit insertion assist.
+- **Lambert / Multi-Gravity-Assist (MGA) Autopilot:** Built-in Izzo (2015) 2D Lambert solver and 1-hop / 2-hop patched-conics slingshot planner verified against exact 30 Hz $N$-body rollouts — plotting live dotted trajectories, periapsis markers, future intercept rings, and countdown ETAs across moving orbits.
+- **Fly-by-Wire Attitude & Retro Braking:** Sub-degree critically damped RCS rotation, short-tap front retro-jet braking, and hold-to-flip-and-burn deceleration.
+- **Lagrange L1 Jump Pockets:** Creep into an L1 gravitational null pocket (or climb out to the system rim) to jump straight to HyperSpace from deep inside a star system.
+- **HD Vector Precursor Flagship & Tactical Map:** Dynamic 3-regime proximity zoom, procedural planet shadows and lunar eclipses, live vector Flagship rendering reflecting installed modules, and an interactive clickable minimap.
+
+### Orbital Controls Quick Reference
+
+| Input | Action |
+| :--- | :--- |
+| **Left / Right** | Rotate Flagship (fly-by-wire RCS) |
+| **Up / Thrust** | Fire main drive |
+| **Down** | Tap for front retro-jets; hold to flip-and-burn brake |
+| **Tab / Shift+Tab** | Cycle target forward / backward (works in flight & Orbit/Scan menus) |
+| **Enter / Space / Fire** | Enter Orbit / Scan when Orbit Locked; otherwise engage Autopilot to target |
+| **J / Special** | Jump to HyperSpace when Jump Available (L1 pocket or low-gravity rim); else engage Autopilot |
+| **M** | Cycle tactical map: `Mini → Max → Mini → Off` |
+| **Left-Click / Right-Click** | Click any body on map or viewport to target & engage Autopilot; right-click to cancel Autopilot |
+
+### Downloads & Packages
+
+Pre-built drop-in packages (bundled with the matching `0.8.6` base content pack `mm-0.8.6-content.uqm`) are published on the [**Releases**](https://github.com/tikaydaes/UQM-MegaMod/releases) page:
+
+- **Debian / Ubuntu:** `uqm-megamod-orbital_0.8.6-1_amd64.deb` (drop-in replacement for `uqm-megamod`)
+- **Arch Linux / AUR:** `uqm-megamod-orbital-git` `.pkg.tar.zst` + `PKGBUILD` / `.SRCINFO` (drop-in replacement compatible with official AUR `uqm-megamod-data` and all `uqm-megamod-addon-*` packs)
+- **Linux Universal:** Flatpak (`.flatpak`), Snap (`.snap`), and portable `.tar.gz`
+- **macOS:** `.dmg` and `.zip` app bundles for both Apple Silicon (`arm64`) and Intel (`x86_64`)
+- **Windows:** Self-contained NSIS installer (`-setup.exe`) and portable `.zip` (`x86_64`)
+
+*(You can still toggle Orbital Mechanics on or off in the MegaMod Setup Menu at any time.)*
+
+---
+
+## Upstream UQM-MegaMod README
+
 ![title](https://github.com/JHGuitarFreak/UQM-MegaMod/assets/104330805/d6f09a02-5eec-4bb7-81d6-4e5e049fd856)
 ___
 
