@@ -888,6 +888,7 @@ DoInstallModule (MENU_STATE *pMS)
 						|| old_slot_piece == HIGHEFF_FUELSYS)
 				{
 					DWORD volume;
+					DWORD new_cap;
 
 					volume = (DWORD)CountSISPieces (FUEL_TANK)
 							* FUEL_TANK_CAPACITY
@@ -895,17 +896,32 @@ DoInstallModule (MENU_STATE *pMS)
 							* HEFUEL_TANK_CAPACITY;
 					volume -= (old_slot_piece == FUEL_TANK
 							? FUEL_TANK_CAPACITY : HEFUEL_TANK_CAPACITY);
-					if (GLOBAL_SIS (FuelOnBoard) > volume + FUEL_RESERVE)
+					new_cap = volume + FUEL_RESERVE;
+					if (GLOBAL_SIS (FuelOnBoard) > new_cap)
 					{	// fuel tank still needed for the fuel on board
-						if(!optInfiniteFuel)
+						DWORD excess = GLOBAL_SIS (FuelOnBoard) - new_cap;
+						if (!optInfiniteFuel)
 						{
-							PlayMenuSound (MENU_SOUND_FAILURE);
-							return (TRUE);
-						} else {
-							if (old_slot_piece == FUEL_TANK)
-								DeltaSISGauges (0,-FUEL_TANK_CAPACITY,0);
+							if (excess <= GLOBAL_SIS (ScoopedFuelOnBoard))
+							{	// Vent excess scooped gas for 0 RU so tank
+								// removal never soft-locks the player.
+								PreUpdateFlashRect ();
+								DeltaSISGauges (0, -(SDWORD)excess, 0);
+								RedistributeFuel ();
+								PostUpdateFlashRect ();
+							}
 							else
-								DeltaSISGauges (0,-HEFUEL_TANK_CAPACITY,0);
+							{	// Excess includes purchased station fuel.
+								PlayMenuSound (MENU_SOUND_FAILURE);
+								return (TRUE);
+							}
+						}
+						else
+						{
+							if (old_slot_piece == FUEL_TANK)
+								DeltaSISGauges (0, -FUEL_TANK_CAPACITY, 0);
+							else
+								DeltaSISGauges (0, -HEFUEL_TANK_CAPACITY, 0);
 						}
 					}
 				}
@@ -1308,12 +1324,30 @@ InitFlash:
 }
 
 static void
+GetOutfitFuelFlashRect (RECT *pRect)
+{
+	if (IsSISFuelExpandedDisplay ())
+	{
+		pRect->corner.x = RES_SCALE (3);
+		pRect->corner.y = RES_SCALE (24);
+		pRect->extent.width = STATUS_WIDTH - RES_SCALE (6);
+		pRect->extent.height = RES_SCALE (7);
+	}
+	else
+	{
+		GetGaugeRect (pRect, FALSE);
+	}
+}
+
+static void
 ChangeFuelQuantity (void)
 {
 	SDWORD incr = 0; // Fuel increment in fuel points (not units).
 	const SDWORD maxFit =
 			GetFuelTankCapacity() - (SDWORD)GLOBAL_SIS (FuelOnBoard);
-	const SDWORD minFit = -(SDWORD)GLOBAL_SIS (FuelOnBoard);
+	const DWORD sellable = GetSellableFuelOnBoard ();
+	const SDWORD minFit =
+			-((SDWORD)(sellable / FUEL_TANK_SCALE) * FUEL_TANK_SCALE);
 	
 	if (PulsedInputState.menu[KEY_MENU_UP])
 		incr = FUEL_TANK_SCALE;  // +1 Unit
@@ -1328,7 +1362,7 @@ ChangeFuelQuantity (void)
 	else if (PulsedInputState.menu[KEY_MENU_ZOOM_IN])
 		incr = maxFit; // Fill to max
 	else if (PulsedInputState.menu[KEY_MENU_ZOOM_OUT])
-		incr = minFit; // Empty the tanks
+		incr = minFit; // Empty sellable purchased fuel
 	else
 		return;
 
@@ -1359,7 +1393,22 @@ ChangeFuelQuantity (void)
 	{
 		const int cost = (incr / FUEL_TANK_SCALE) * GLOBAL (FuelCost);
 		PreUpdateFlashRect ();
-		DeltaSISGauges (0, incr, -cost);
+		if (incr < 0)
+		{	// Selling purchased station fuel at Starbase must NOT
+			// consume ScoopedFuelOnBoard (unlike flight burns).
+			const DWORD savedScooped = GLOBAL_SIS (ScoopedFuelOnBoard);
+			BatchGraphics ();
+			DeltaSISGauges (0, incr, -cost);
+			GLOBAL_SIS (ScoopedFuelOnBoard) =
+					(savedScooped <= GLOBAL_SIS (FuelOnBoard))
+					? savedScooped : GLOBAL_SIS (FuelOnBoard);
+			DrawSISFuelReadout ();
+			UnbatchGraphics ();
+		}
+		else
+		{
+			DeltaSISGauges (0, incr, -cost);
+		}
 		PostUpdateFlashRect ();
 		RedistributeFuel ();
 	}
@@ -1367,7 +1416,7 @@ ChangeFuelQuantity (void)
 	{   // Make fuel gauge flash.
 		RECT r;
 		CONTEXT oldContext = SetContext (StatusContext);
-		GetGaugeRect (&r, FALSE);
+		GetOutfitFuelFlashRect (&r);
 		SetFlashRect (&r, FALSE);
 		SetContext (oldContext);
 	}
@@ -1421,9 +1470,39 @@ DoOutfit (MENU_STATE *pMS)
 			else
 				s.frame = SetAbsFrameIndex (s.frame, 0);
 
+			// Round FuelOnBoard to multiples of FUEL_TANK_SCALE and align
+			// ScoopedFuelOnBoard so fractional scooped gas can never become
+			// sellable RU.
+			{
+				const DWORD sellable = GetSellableFuelOnBoard ();
+				const DWORD sellable_floor =
+						(sellable / FUEL_TANK_SCALE) * FUEL_TANK_SCALE;
+				const BOOLEAN had_scooped =
+						(GLOBAL_SIS (ScoopedFuelOnBoard) > 0);
+
+				GLOBAL_SIS (FuelOnBoard) =
+						(GLOBAL_SIS (FuelOnBoard)
+						+ (FUEL_TANK_SCALE >> 1)) / FUEL_TANK_SCALE;
+				GLOBAL_SIS (FuelOnBoard) *= FUEL_TANK_SCALE;
+
+				if (had_scooped)
+				{
+					if (GLOBAL_SIS (FuelOnBoard) > sellable_floor)
+						GLOBAL_SIS (ScoopedFuelOnBoard) =
+								GLOBAL_SIS (FuelOnBoard) - sellable_floor;
+					else
+						GLOBAL_SIS (ScoopedFuelOnBoard) = 0;
+				}
+				if (GLOBAL_SIS (ScoopedFuelOnBoard)
+						> GLOBAL_SIS (FuelOnBoard))
+					GLOBAL_SIS (ScoopedFuelOnBoard) =
+							GLOBAL_SIS (FuelOnBoard);
+			}
+
 			SetTransitionSource (NULL);
 			BatchGraphics ();
 			DrawSISFrame ();
+			SetSISFuelExpandedDisplay (TRUE);
 			DrawSISMessage (GAME_STRING (STARBASE_STRING_BASE + 2));
 			DrawSISTitle (GAME_STRING (STARBASE_STRING_BASE));
 
@@ -1497,11 +1576,6 @@ DoOutfit (MENU_STATE *pMS)
 			UnbatchGraphics ();
 			
 			SetFlashRect (SFR_MENU_3DO, FALSE);
-
-			GLOBAL_SIS (FuelOnBoard) =
-					(GLOBAL_SIS (FuelOnBoard)
-					+ (FUEL_TANK_SCALE >> 1)) / FUEL_TANK_SCALE;
-			GLOBAL_SIS (FuelOnBoard) *= FUEL_TANK_SCALE;
 		}
 
 		SetContext (StatusContext);
@@ -1521,6 +1595,7 @@ DoOutfit (MENU_STATE *pMS)
 		else
 		{
 ExitOutfit:
+			SetSISFuelExpandedDisplay (FALSE);
 			if (pMS->CurState < OUTFIT_EXIT)
 				DrawMenuStateStrings (PM_FUEL, OUTFIT_EXIT);
 			DestroyDrawable (ReleaseDrawable (pMS->CurFrame));
@@ -1550,7 +1625,7 @@ ExitOutfit:
 				DrawMenuStateStrings (PM_FUEL, pMS->CurState);
 				pMS->CurState = OUTFIT_DOFUEL;
 				SetContext (StatusContext);
-				GetGaugeRect (&r, FALSE);
+				GetOutfitFuelFlashRect (&r);
 				SetFlashRect (&r, FALSE);
 				break;
 			}

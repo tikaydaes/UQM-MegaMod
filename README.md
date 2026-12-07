@@ -9,20 +9,24 @@
 - **Stable Orbit Capture & Hands-Off Assist:** Match orbital speed to lock into a thruster-free circular orbit before entering planet/station menus, or coast toward a world for gentle hands-off orbit insertion assist.
 - **Lambert / Multi-Gravity-Assist (MGA) Autopilot:** Built-in Izzo (2015) 2D Lambert solver and 1-hop / 2-hop patched-conics slingshot planner verified against exact 30 Hz $N$-body rollouts — plotting live dotted trajectories, periapsis markers, future intercept rings, and countdown ETAs across moving orbits.
 - **Fly-by-Wire Attitude & Retro Braking:** Sub-degree critically damped RCS rotation, short-tap front retro-jet braking, and hold-to-flip-and-burn deceleration.
-- **Lagrange L1 Jump Pockets:** Creep into an L1 gravitational null pocket (or climb out to the system rim) to jump straight to HyperSpace from deep inside a star system.
+- **Lagrange L1 / L2 / L4 / L5 Jump Pockets:** Creep into a planetary L1, L2, L4, or L5 (or lunar L1) gravitational jump pocket — or climb out to the system rim — to jump straight to HyperSpace from deep inside a star system.
+- **Solar-Corona & Gas-Giant Fuel Scooping:** Passive solar-wind matter scoops harvest fuel across the system, ramping up dramatically when skimming close to a star's corona or dipping near a gas giant's upper atmosphere with a live HUD scoop-rate readout. Target and enter **Solar Orbit** around any star to deploy the **Dedicated Solar Scoop** (`Enter`: `10s` deploy, turbo refueling while locked in orbit, `15s` undeploy before breaking orbit).
 - **HD Vector Precursor Flagship & Tactical Map:** Dynamic 3-regime proximity zoom, procedural planet shadows and lunar eclipses, live vector Flagship rendering reflecting installed modules, and an interactive clickable minimap.
 
 ### Orbital Controls Quick Reference
 
 | Input | Action |
 | :--- | :--- |
-| **Left / Right** | Rotate Flagship (fly-by-wire RCS) |
+| **Left / Right** | Rotate Flagship (fly-by-wire RCS) — short taps perform fine precision aiming; hold for full turning-jet speed |
 | **Up / Thrust** | Fire main drive |
-| **Down** | Tap for front retro-jets; hold to flip-and-burn brake |
-| **Tab / Shift+Tab** | Cycle target forward / backward (works in flight & Orbit/Scan menus) |
-| **Enter / Space / Fire** | Enter Orbit / Scan when Orbit Locked; otherwise engage Autopilot to target |
-| **J / Special** | Jump to HyperSpace when Jump Available (L1 pocket or low-gravity rim); else engage Autopilot |
+| **Down** | Tap for front retro-jets; hold to flip-and-burn brake; quick second tap after braking/stopping flips 180° at max turn speed (tap again to toggle back; steer with Left/Right to cancel) |
+| **Tab / Shift+Tab** | Cycle target forward / backward across the Star, planets, moons, and system rim (works in flight & Orbit/Scan menus) |
+| **T** | Toggle **Beam** targeting — continuously locks onto the first body (including the Star) or Lagrange jump pocket directly ahead of your ship's facing |
+| **Enter / Space / Fire** | Enter Orbit / Scan when Orbit Locked on a world; deploy/undeploy **Dedicated Solar Scoop** (`10s` deploy / `15s` undeploy) when in Solar Orbit; otherwise engage Autopilot to target |
+| **J / Special** | Jump to HyperSpace when Jump Available (L1 / L2 / L4 / L5 pocket or low-gravity rim); else engage Autopilot |
 | **M** | Cycle tactical map: `Mini → Max → Mini → Off` |
+| **V** | Toggle first-person **Bridge View** / Top-Down orbital camera |
+| **- / = / 0** | Zoom camera out / in (full solar system to ship close-up, or Bridge optics); `0` resets to adaptive zoom |
 | **Left-Click / Right-Click** | Click any body on map or viewport to target & engage Autopilot; right-click to cancel Autopilot |
 
 ### Downloads & Packages

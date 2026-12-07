@@ -2930,10 +2930,18 @@ Orbital_IP_frame (void)
 	static BOOLEAN prev_special = FALSE;
 	static BOOLEAN prev_next = FALSE;
 	static BOOLEAN prev_map = FALSE;
+	static BOOLEAN prev_view = FALSE;
+	static BOOLEAN prev_boresight = FALSE;
+	static BOOLEAN prev_zoom_reset = FALSE;
+	static BOOLEAN prev_zoom_out = FALSE;
+	static BOOLEAN prev_zoom_in = FALSE;
+	static int zoom_out_hold = 0;
+	static int zoom_in_hold = 0;
 	static SIZE rot_counter = 0;
 	BOOLEAN turn_left, turn_right, thrust_up, brake_down;
-	BOOLEAN action_now, special_now, next_now, map_now;
-	BOOLEAN action_edge, special_edge, next_edge, map_edge;
+	BOOLEAN action_now, special_now, next_now, map_now, view_now, boresight_now;
+	BOOLEAN action_edge, special_edge, next_edge, map_edge, view_edge, boresight_edge;
+	BOOLEAN zoom_reset_now, zoom_out_now, zoom_in_now;
 	BATTLE_INPUT_STATE InputState;
 	const Uint8 *kb;
 
@@ -2977,6 +2985,8 @@ Orbital_IP_frame (void)
 			|| (kb && kb[SDL_SCANCODE_TAB]);
 	map_now = CurrentInputState.menu[KEY_MENU_TOGGLEMAP] != 0
 			|| (kb && kb[SDL_SCANCODE_M]);
+	view_now = (kb && kb[SDL_SCANCODE_V]);
+	boresight_now = (kb && kb[SDL_SCANCODE_T]);
 
 	action_edge = (action_now && !prev_action)
 			|| PulsedInputState.menu[KEY_MENU_SELECT];
@@ -2986,11 +2996,61 @@ Orbital_IP_frame (void)
 			|| PulsedInputState.menu[KEY_MENU_NEXT];
 	map_edge = (map_now && !prev_map)
 			|| PulsedInputState.menu[KEY_MENU_TOGGLEMAP];
+	view_edge = (view_now && !prev_view);
+	boresight_edge = (boresight_now && !prev_boresight);
 
 	prev_action = action_now;
 	prev_special = special_now;
 	prev_next = next_now;
 	prev_map = map_now;
+	prev_view = view_now;
+	prev_boresight = boresight_now;
+
+	/* Zoom modifier keys: 0 = reset to adaptive zoom, - = zoom out, = / + = zoom in */
+	zoom_reset_now = (kb && (kb[SDL_SCANCODE_0] || kb[SDL_SCANCODE_KP_0]));
+	zoom_out_now = (kb && (kb[SDL_SCANCODE_MINUS] || kb[SDL_SCANCODE_KP_MINUS]));
+	zoom_in_now = (kb && (kb[SDL_SCANCODE_EQUALS] || kb[SDL_SCANCODE_KP_PLUS]));
+
+	if (zoom_reset_now && !prev_zoom_reset)
+		OrbitalView_ResetZoom ();
+
+	if (zoom_out_now && !zoom_in_now)
+	{
+		if (!prev_zoom_out)
+		{
+			OrbitalView_AdjustZoom (1.0 / 1.35);
+			zoom_out_hold = 0;
+		}
+		else if (++zoom_out_hold > 6)
+		{
+			OrbitalView_AdjustZoom (0.958);
+		}
+	}
+	else
+	{
+		zoom_out_hold = 0;
+	}
+
+	if (zoom_in_now && !zoom_out_now)
+	{
+		if (!prev_zoom_in)
+		{
+			OrbitalView_AdjustZoom (1.35);
+			zoom_in_hold = 0;
+		}
+		else if (++zoom_in_hold > 6)
+		{
+			OrbitalView_AdjustZoom (1.0 / 0.958);
+		}
+	}
+	else
+	{
+		zoom_in_hold = 0;
+	}
+
+	prev_zoom_reset = zoom_reset_now;
+	prev_zoom_out = zoom_out_now;
+	prev_zoom_in = zoom_in_now;
 
 	/* Starmap HyperSpace autopilot integration */
 	if (GLOBAL (autopilot.x) != ~0 && GLOBAL (autopilot.y) != ~0)
@@ -3005,6 +3065,10 @@ Orbital_IP_frame (void)
 				ZeroAdvancedAutoPilot ();
 				ZeroAdvancedQuasiPilot ();
 			}
+		}
+		else if (Orbital_IsScoopOrbitLocked ())
+		{
+			/* Cannot jump or engage rim autopilot while Dedicated Solar Scoop is deployed */
 		}
 		else if (OrbitalSys.jump_available)
 		{
@@ -3022,6 +3086,12 @@ Orbital_IP_frame (void)
 	if (map_edge)
 		OrbitalView_ToggleFullMap ();
 
+	if (view_edge)
+		OrbitalView_ToggleBridgeView ();
+
+	if (boresight_edge)
+		Orbital_ToggleBoresightMode ();
+
 	if (next_edge)
 	{
 		BOOLEAN shift_held = (kb && (kb[SDL_SCANCODE_LSHIFT] || kb[SDL_SCANCODE_RSHIFT]))
@@ -3035,7 +3105,11 @@ Orbital_IP_frame (void)
 	/* Special / J key: intra-system HyperSpace jump when Jump Available, else engage Autopilot */
 	if (special_edge)
 	{
-		if (OrbitalSys.jump_available)
+		if (Orbital_IsScoopOrbitLocked ())
+		{
+			/* Cannot jump or leave Solar Orbit while Solar Scoop is deployed/retracting */
+		}
+		else if (OrbitalSys.jump_available)
 		{
 			Orbital_ResetSavedState ();
 			GLOBAL (CurrentActivity) |= END_INTERPLANETARY;
@@ -3047,9 +3121,10 @@ Orbital_IP_frame (void)
 		}
 	}
 
-	/* Action key (Fire/Enter/Space): open Planet Scan/Lander when Orbit Locked,
-	 * otherwise engage Precursor Autopilot to the selected target. If the zoomed
-	 * tactical minimap is open, unzoom it as soon as Enter confirms the target! */
+	/* Action key (Fire/Enter/Space): toggle Dedicated Solar Scoop in Solar Orbit,
+	 * open Planet Scan/Lander when Orbit Locked on a planet/moon, otherwise engage
+	 * Precursor Autopilot to the selected target. If the zoomed tactical minimap is
+	 * open, unzoom it as soon as Enter confirms the target! */
 	if (action_edge)
 	{
 		if (OrbitalView.full_map_open)
@@ -3059,7 +3134,14 @@ Orbital_IP_frame (void)
 			OrbitalView.map_cycle_step = 0;
 		}
 
-		if (Orbital_CanEnterOrbit ())
+		if (Orbital_GetLockedBody () == 0)
+		{
+			if (Orbital_IsScoopOrbitLocked () || OrbitalSys.selected_target == 0)
+				Orbital_ToggleSolarScoop ();
+			else
+				Orbital_EngageAutopilot ();
+		}
+		else if (Orbital_CanEnterOrbit ())
 		{
 			PLANET_DESC *target_world =
 					Orbital_PrepareOrbitEntry (Orbital_GetLockedBody ());

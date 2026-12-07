@@ -494,6 +494,8 @@ LoadSisState (SIS_STATE *SSPtr, void *fp, BOOLEAN try_core,
 	COUNT SisNameSize = (legacyMM == 1 || try_core) ?
 			LEGACY_SIS_NAME_SIZE : SIS_NAME_SIZE;
 
+	SSPtr->ScoopedFuelOnBoard = 0;
+
 	if (
 			read_32s (fp, &SSPtr->log_x) != 1 ||
 			read_32s (fp, &SSPtr->log_y) != 1 ||
@@ -885,6 +887,7 @@ LoadGame (COUNT which_game, SUMMARY_DESC *SummPtr, uio_Stream *in_fp, BOOLEAN tr
 	}
 
 	GlobData.SIS_state = SummPtr->SS;
+	GLOBAL_SIS (ScoopedFuelOnBoard) = 0;
 
 	optCustomSeed = GLOBAL_SIS (Seed);
 	optShipSeed = (GLOBAL_SIS (ShipSeed) != 0 ? true : false);
@@ -1012,6 +1015,26 @@ LoadGame (COUNT which_game, SUMMARY_DESC *SummPtr, uio_Stream *in_fp, BOOLEAN tr
 			}
 			LoadBattleGroup (in_fp, chunkSize);
 			break;
+		case SCOOP_FUEL_TAG:
+			if (chunkSize >= 4)
+			{
+				if (read_32 (in_fp, &GLOBAL_SIS (ScoopedFuelOnBoard)) != 1)
+				{
+					res_CloseResFile (in_fp);
+					return FALSE;
+				}
+				if (chunkSize > 4 && skip_8 (in_fp, (COUNT)(chunkSize - 4)) != 1)
+				{
+					res_CloseResFile (in_fp);
+					return FALSE;
+				}
+			}
+			else if (chunkSize > 0 && skip_8 (in_fp, (COUNT)chunkSize) != 1)
+			{
+				res_CloseResFile (in_fp);
+				return FALSE;
+			}
+			break;
 		default:
 			log_add (log_Debug, "Skipping chunk of tag %08X (size %u)", chunk, chunkSize);
 			if (skip_8(in_fp, chunkSize) != 1)
@@ -1023,6 +1046,9 @@ LoadGame (COUNT which_game, SUMMARY_DESC *SummPtr, uio_Stream *in_fp, BOOLEAN tr
 		}
 	}
 	res_CloseResFile (in_fp);
+
+	if (GLOBAL_SIS (ScoopedFuelOnBoard) > GLOBAL_SIS (FuelOnBoard))
+		GLOBAL_SIS (ScoopedFuelOnBoard) = GLOBAL_SIS (FuelOnBoard);
 
 	EncounterGroup = 0;
 	EncounterRace = -1;

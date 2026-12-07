@@ -52,6 +52,7 @@ extern "C" {
 #define SCAN_TAG         0x6e616353 // "Scan": Scan Masks (stuff picked up)
 #define BATTLE_GROUP_TAG 0x70477442 // "BtGp": Battle Group definition
 #define GROUP_LIST_TAG   0x73707247 // "Grps": Group List
+#define SCOOP_FUEL_TAG   0x6c466353 // "ScFl": Scooped fuel on board
 
 typedef struct
 {

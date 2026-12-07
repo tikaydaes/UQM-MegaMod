@@ -24,8 +24,8 @@ extern "C" {
 #define ORBITAL_MAX_PREDICT_PTS 180
 #define ORBITAL_MAX_PLAN_PTS 256
 #define ORBITAL_MAX_PLAN_HOPS 2
-#define ORBITAL_MAX_LAGRANGE_PTS 48
-#define ORBITAL_LAGRANGE_SNAP_RADIUS 45.0 /* Tight L1 capture radius matching visual ring (OU) */
+#define ORBITAL_MAX_LAGRANGE_PTS 96
+#define ORBITAL_LAGRANGE_SNAP_RADIUS 45.0 /* Tight Lagrange capture radius matching visual ring (OU) */
 #define ORBITAL_MAX_NPCS 64
 
 /* Expansive solar-system scale multiplier over legacy UQM's 4096-unit map.
@@ -37,6 +37,12 @@ extern "C" {
 /* Special target indices */
 #define ORBITAL_TARGET_NONE (-1)
 #define ORBITAL_TARGET_RIM  (-2)
+#define ORBITAL_TARGET_LAGRANGE_BASE 1000
+#define ORBITAL_TARGET_IS_LAGRANGE(t) \
+	((t) >= ORBITAL_TARGET_LAGRANGE_BASE \
+	 && (t) < ORBITAL_TARGET_LAGRANGE_BASE + OrbitalSys.num_lagrange)
+#define ORBITAL_TARGET_LAGRANGE_IDX(t) ((t) - ORBITAL_TARGET_LAGRANGE_BASE)
+#define ORBITAL_TARGET_MAKE_LAGRANGE(idx) (ORBITAL_TARGET_LAGRANGE_BASE + (idx))
 
 typedef enum
 {
@@ -53,6 +59,17 @@ typedef enum
 	ORBITAL_MODE_LAGRANGE_LOCK,
 	ORBITAL_MODE_AUTOPILOT
 } ORBITAL_FLIGHT_MODE;
+
+typedef enum
+{
+	ORBITAL_SCOOP_STOWED = 0,
+	ORBITAL_SCOOP_DEPLOYING,
+	ORBITAL_SCOOP_DEPLOYED,
+	ORBITAL_SCOOP_UNDEPLOYING
+} ORBITAL_SCOOP_STATE;
+
+#define ORBITAL_SCOOP_DEPLOY_SEC    10.0
+#define ORBITAL_SCOOP_UNDEPLOY_SEC  15.0
 
 typedef struct
 {
@@ -97,9 +114,10 @@ typedef struct
 typedef struct
 {
 	double x, y;
-	double vx, vy;          /* Co-orbital velocity of the L1 point (OU/s) */
+	double vx, vy;          /* Co-orbital velocity of the Lagrange point (OU/s) */
 	int body_a;             /* Usually star or planet */
 	int body_b;             /* Usually planet or moon */
+	BYTE kind;              /* 1=L1, 2=L2, 4=L4, 5=L5 */
 } ORBITAL_LAGRANGE_PT;
 
 typedef struct
@@ -118,9 +136,20 @@ typedef struct
 	int rcs_cmd;            /* -1 = CW puff, 0 = none, +1 = CCW puff */
 	BOOLEAN retro_rcs_firing; /* TRUE when forward retro jets are braking on short Down tap */
 	double brake_hold_time;   /* Duration Down has been held (<0.35s = front jets, >=0.35s = flip) */
+	double turn_hold_time;    /* Duration Left/Right has been continuously held (sec) */
+	int turn_hold_dir;        /* -1 = left, 0 = none, +1 = right */
+	BOOLEAN prev_brake_down;  /* Previous frame Down state for quick-tap edge detection */
+	double flip_rearm_timer;  /* Quick-tap Down 180-deg reverse-flip rearm window (sec) */
+	BOOLEAN pending_flip_active; /* TRUE while executing a max-speed 180-deg flip */
+	BOOLEAN flip_is_return_toggle; /* TRUE for quick-tap return flip; FALSE for flip-and-burn completion */
+	BOOLEAN flip_base_latched;   /* TRUE when flip_base_heading was latched from flip-and-burn desired_retro */
+	double pending_flip_heading; /* Target heading of the active flip (rad) */
+	double flip_base_heading;    /* Base heading recorded at complete stop for +/-pi toggling */
+	BOOLEAN flip_toggled_state;  /* FALSE = flip_base_heading, TRUE = flip_base_heading + pi */
 	BOOLEAN retro_holding;  /* TRUE when Down is holding stationary position */
 	BOOLEAN orbit_settled;  /* TRUE once Orbit Lock has settled (zero continual thrust) */
 	double orbit_angle;     /* Exact Keplerian angle while settled in Orbit Lock */
+	double orbit_heading_offset; /* Desired heading offset relative to orbital tangent */
 	double bounce_timer;    /* Brief timer after Super Melee-style bounce */
 
 	ORBITAL_FLIGHT_MODE mode;
@@ -135,6 +164,10 @@ typedef struct
 	int assist_body;           /* Candidate body highlighted for orbit assist (-1 = none) */
 	double assist_flash_timer; /* Elapsed seconds in 3-flash countdown (0..1.5s) */
 	BOOLEAN assist_active;     /* TRUE once 3 flashes complete & micro-adjusting */
+
+	/* Dedicated Solar Scoop mode (only in Solar Orbit around bodies[0]) */
+	ORBITAL_SCOOP_STATE scoop_deploy_state;
+	double scoop_deploy_timer; /* elapsed sec in DEPLOYING (0..10) or UNDEPLOYING (0..15) */
 } ORBITAL_SHIP;
 
 typedef struct
@@ -214,6 +247,8 @@ typedef struct
 
 	ORBITAL_SHIP flagship;
 	int selected_target;    /* Currently targeted body index (or RIM / NONE) */
+	BOOLEAN boresight_mode; /* When TRUE, continuously lock onto first body along heading */
+	double manual_turn_optics_scale; /* >=1.0 telephoto optics scale from Bridge View zoom (1.0 default) */
 	int nearest_body;       /* Closest planet/moon body index */
 	double nearest_dist;
 
@@ -292,6 +327,8 @@ void Orbital_StepFlagship (double dt,
 
 /* Target selection & autopilot helpers */
 void Orbital_CycleTarget (int direction);
+int Orbital_FindBodyAlongHeading (double max_cone_rad);
+void Orbital_ToggleBoresightMode (void);
 void Orbital_SetTarget (int body_index, BOOLEAN engage_autopilot);
 void Orbital_EngageAutopilot (void);
 void Orbital_CancelAutopilot (void);
@@ -302,6 +339,8 @@ int Orbital_FindBodyByPlanetMoon (int planet_idx, int moon_idx);
 PLANET_DESC *Orbital_PrepareOrbitEntry (int body_index);
 BOOLEAN Orbital_CanEnterOrbit (void);
 int Orbital_GetLockedBody (void);
+BOOLEAN Orbital_ToggleSolarScoop (void);
+BOOLEAN Orbital_IsScoopOrbitLocked (void);
 
 /* Shared Newtonian AI stepping for alien IP fleets & probes */
 void Orbital_ClearNpcs (void);

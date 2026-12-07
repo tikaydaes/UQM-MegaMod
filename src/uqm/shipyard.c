@@ -2574,6 +2574,7 @@ DoShipyard (MENU_STATE *pMS)
 			SetTransitionSource (NULL);
 			BatchGraphics ();
 			DrawSISFrame ();
+			SetSISFuelExpandedDisplay (TRUE);
 			DrawSISMessage (GAME_STRING (STARBASE_STRING_BASE + 3));
 			DrawSISTitle (GAME_STRING (STARBASE_STRING_BASE));
 			SetContext (SpaceContext);
@@ -2639,6 +2640,7 @@ DoShipyard (MENU_STATE *pMS)
 			|| GLOBAL (CurrentActivity) & CHECK_LOAD)
 	{
 ExitShipyard:
+		SetSISFuelExpandedDisplay (FALSE);
 		SetInputCallback (NULL);
 
 		if (pMS->CurState < SHIPYARD_EXIT)

@@ -163,6 +163,7 @@ typedef struct
 	DWORD ResUnits;
 
 	DWORD FuelOnBoard;
+	DWORD ScoopedFuelOnBoard;
 	COUNT CrewEnlisted;
 			// Number of crew on board, not counting the captain.
 			// Set to (COUNT) ~0 to indicate game over.
@@ -262,6 +263,7 @@ extern COUNT GetSBayCapacity (POINT *ppt);
 
 extern DWORD GetModuleFuelCapacity (BYTE moduleType);
 extern DWORD GetFuelTankCapacity (void);
+extern DWORD GetSellableFuelOnBoard (void);
 
 extern COUNT CountSISPieces (BYTE piece_type);
 
@@ -269,6 +271,9 @@ extern void DrawFlagshipName (BOOLEAN InStatusArea, bool NewGame);
 extern void DrawCaptainsName (bool NewGame);
 
 extern void DrawFuelInFTanks (BOOLEAN isOutfit);
+extern void SetSISFuelExpandedDisplay (BOOLEAN expanded);
+extern BOOLEAN IsSISFuelExpandedDisplay (void);
+extern void DrawSISFuelReadout (void);
 extern FRAME hdFuelFrame;// Frame for HD fuel with smooth gradient
 
 typedef enum

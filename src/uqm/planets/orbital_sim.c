@@ -27,13 +27,16 @@ ORBITAL_SYSTEM OrbitalSys;
 /* Simulation constants tuned for expansive 4x solar systems, huge worlds relative
  * to the ship, calm majestic orbits, and true brachistochrone accel/decel burns */
 #define SIM_SUBSTEPS            6
-#define JUMP_GRAV_THRESHOLD     2.4    /* |a_grav| OU/s^2 below which intra-system Jump is available */
+#define JUMP_GRAV_THRESHOLD     0.022  /* Extremely low |a_grav| OU/s^2 for open-space Jump (outer rim / nulls) */
 #define LAGRANGE_SNAP_RADIUS    ORBITAL_LAGRANGE_SNAP_RADIUS /* Tight L1 capture radius (45 OU) */
 #define LAGRANGE_SNAP_MAX_SPEED 28.0   /* Very slow relative speed required for L1 lock (OU/s) */
 #define LAGRANGE_ESCAPE_COOLDOWN 2.5   /* Seconds after breaking L1 lock before it can re-arm */
 #define FUEL_BURN_RATE_PER_SEC  3.2    /* Raw SIS fuel units/sec at full burn */
 #define SCOOP_BASE_RATE         1.8    /* Raw SIS fuel units/sec baseline passive scoop */
 #define SCOOP_SOLAR_BONUS       4.5    /* Extra raw SIS fuel units/sec near star solar wind */
+#define SCOOP_CORONA_BONUS      28.0   /* Extra raw SIS fuel units/sec skimming the solar corona */
+#define SCOOP_GASGIANT_BONUS    24.0   /* Extra raw SIS fuel units/sec skimming/orbiting a gas giant */
+#define SCOOP_DEDICATED_BONUS   120.0  /* Extra raw SIS fuel units/sec in Dedicated Solar Scoop mode */
 #define EMERGENCY_THRUST_RATIO  0.35   /* Fallback acceleration when FuelOnBoard == 0 */
 #define TARGET_SWEEP_BASE_RATE  1.35   /* Base rad/s heading sweep; scales strongly with Turning Jets */
 #define RETRO_ALIGN_TOL         0.24   /* rad tolerance before Down fires main thrusters */
@@ -42,8 +45,8 @@ ORBITAL_SYSTEM OrbitalSys;
 #define ASSIST_IDLE_DELAY       3.0    /* Seconds of no directional keys before orbit assist arms */
 #define ASSIST_FLASH_PERIOD     0.50   /* Seconds per highlight flash cycle (0.25s ON / 0.25s OFF) */
 #define ASSIST_FLASH_DURATION   1.50   /* 3 full flashes before micro-adjusting into orbit */
-#define BRAKE_FLIP_HOLD_TIME    0.35   /* Hold Down >= 0.35s for flip-and-burn; shorter taps fire front jets */
-#define RETRO_JET_MAX_SPEED     340.0  /* Max speed (OU/s) where front retro jets apply; above flips immediately */
+#define BRAKE_FLIP_HOLD_TIME    0.40   /* Hold Down >= 0.40s for flip-and-burn; shorter taps fire front jets */
+#define RETRO_JET_MAX_SPEED     1400.0 /* Max speed (OU/s) where front retro jets apply; above flips immediately */
 #define RETRO_JET_ACCEL_RATIO   0.28   /* Forward retro-jet braking strength relative to main drive */
 
 static const char *const RomanNumerals[] = {
@@ -148,10 +151,14 @@ generateMoonsForPlanet (SOLARSYS_STATE *system, PLANET_DESC *planet)
 static void
 computeLagrangeNulls (void)
 {
+	static const double cos60 = 0.5;
+	static const double sin60 = 0.86602540378443864676;
 	int i;
 	OrbitalSys.num_lagrange = 0;
 
-	/* Analytical L1 gravitational null point between each body and its parent */
+	/* Analytical Lagrange Jump Pockets:
+	 * - Planets (around Star): L1, L2, L4, L5 (skipping L3)
+	 * - Moons (around Planet): L1 only */
 	for (i = 1; i < OrbitalSys.num_bodies
 			&& OrbitalSys.num_lagrange < ORBITAL_MAX_LAGRANGE_PTS; ++i)
 	{
@@ -171,11 +178,13 @@ computeLagrangeNulls (void)
 		if (dist < (p->surf_radius + b->surf_radius + 50.0))
 			continue;
 
+		/* L1: inner gravitational null between body and parent (planets & moons) */
 		ratio = sqrt (b->mu / p->mu);
 		frac = 1.0 / (1.0 + ratio);
 
 		if (dist * frac > p->surf_radius + 20.0
-				&& dist * (1.0 - frac) > b->surf_radius + 20.0)
+				&& dist * (1.0 - frac) > b->surf_radius + 20.0
+				&& OrbitalSys.num_lagrange < ORBITAL_MAX_LAGRANGE_PTS)
 		{
 			ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[OrbitalSys.num_lagrange++];
 			lp->x = p->x + dx * frac;
@@ -184,6 +193,71 @@ computeLagrangeNulls (void)
 			lp->vy = p->vy + (b->vy - p->vy) * frac;
 			lp->body_a = b->parent_index;
 			lp->body_b = i;
+			lp->kind = 1;
+		}
+
+		/* Planets orbiting the Star also generate L2, L4, and L5 (skip L3) */
+		if (b->kind == ORBITAL_BODY_PLANET && p->kind == ORBITAL_BODY_STAR)
+		{
+			double r_hill = dist * cbrt (b->mu / (3.0 * p->mu));
+			double min_l2_off = b->orbit_max + 45.0;
+			double max_l2_dist = ORBITAL_SYSTEM_RADIUS * 0.96;
+			double l2_dist;
+
+			if (r_hill < min_l2_off)
+				r_hill = min_l2_off;
+			l2_dist = dist + r_hill;
+			if (l2_dist > max_l2_dist)
+				l2_dist = max_l2_dist;
+
+			/* L2: anti-solar Hill-scale point outward past the planet */
+			if (l2_dist >= dist + min_l2_off
+					&& OrbitalSys.num_lagrange < ORBITAL_MAX_LAGRANGE_PTS)
+			{
+				double l2_scale = l2_dist / dist;
+				ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[OrbitalSys.num_lagrange++];
+				lp->x = p->x + dx * l2_scale;
+				lp->y = p->y + dy * l2_scale;
+				lp->vx = p->vx + (b->vx - p->vx) * l2_scale;
+				lp->vy = p->vy + (b->vy - p->vy) * l2_scale;
+				lp->body_a = b->parent_index;
+				lp->body_b = i;
+				lp->kind = 2;
+			}
+
+			/* L4 (+60 deg) & L5 (-60 deg): equilateral Trojan points on planet orbit */
+			if (b->orbit_dist > p->surf_radius + 80.0
+					&& b->orbit_dist < ORBITAL_SYSTEM_RADIUS * 0.98)
+			{
+				double rx = (dx / dist) * b->orbit_dist;
+				double ry = (dy / dist) * b->orbit_dist;
+				double rvx = b->vx - p->vx;
+				double rvy = b->vy - p->vy;
+
+				if (OrbitalSys.num_lagrange < ORBITAL_MAX_LAGRANGE_PTS)
+				{
+					ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[OrbitalSys.num_lagrange++];
+					lp->x = p->x + (rx * cos60 - ry * sin60);
+					lp->y = p->y + (rx * sin60 + ry * cos60);
+					lp->vx = p->vx + (rvx * cos60 - rvy * sin60);
+					lp->vy = p->vy + (rvx * sin60 + rvy * cos60);
+					lp->body_a = b->parent_index;
+					lp->body_b = i;
+					lp->kind = 4;
+				}
+
+				if (OrbitalSys.num_lagrange < ORBITAL_MAX_LAGRANGE_PTS)
+				{
+					ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[OrbitalSys.num_lagrange++];
+					lp->x = p->x + (rx * cos60 + ry * sin60);
+					lp->y = p->y + (-rx * sin60 + ry * cos60);
+					lp->vx = p->vx + (rvx * cos60 + rvy * sin60);
+					lp->vy = p->vy + (-rvx * sin60 + rvy * cos60);
+					lp->body_a = b->parent_index;
+					lp->body_b = i;
+					lp->kind = 5;
+				}
+			}
 		}
 	}
 }
@@ -192,6 +266,34 @@ static double
 shipHeadingSweepRate (const ORBITAL_SHIP *ship)
 {
 	return clampd (0.95 + ship->max_ang_accel * 0.28, 1.25, 8.5);
+}
+
+/* Progressive precision tap-turning for manual player steering:
+ * brief arrow-key taps rotate at a crisp fine rate (further scaled down in
+ * Bore-Sight and Bridge telephoto zoom), then smoothly ramp continuously up
+ * to a controllable manual top speed (~5.0 rad/s cap) while AI/Autopilot/flip-and-burn
+ * retain full shipHeadingSweepRate(). */
+static double
+manualTurnSweepRate (const ORBITAL_SHIP *ship)
+{
+	double manual_max = clampd (shipHeadingSweepRate (ship), 1.25, 5.0);
+	double opt_scale = (OrbitalSys.manual_turn_optics_scale > 1.0)
+			? clampd (OrbitalSys.manual_turn_optics_scale, 1.0, 3.6) : 1.0;
+	double fine_rate = (OrbitalSys.boresight_mode ? 0.26 : 0.34) / opt_scale;
+	double top_rate = manual_max / sqrt (opt_scale);
+	double ramp_dur = clampd (0.24 + (manual_max - 1.25) * 0.11, 0.24, 0.66);
+	double t = ship->turn_hold_time;
+
+	if (top_rate <= fine_rate)
+		return top_rate;
+	if (t <= 0.05)
+		return fine_rate;
+	if (t >= 0.05 + ramp_dur)
+		return top_rate;
+	{
+		double u = (t - 0.05) / ramp_dur;
+		return fine_rate + (top_rate - fine_rate) * (u * u);
+	}
 }
 
 void
@@ -454,12 +556,19 @@ checkOrbitLockCandidate (const ORBITAL_SHIP *ship, int target_filter, int *out_d
 	if (ship->bounce_timer > 0.0)
 		return -1;
 
-	for (i = 1; i < OrbitalSys.num_bodies; ++i)
+	for (i = 0; i < OrbitalSys.num_bodies; ++i)
 	{
 		const ORBITAL_BODY *b = &OrbitalSys.bodies[i];
 		double dx, dy, dist, nx, ny, tx, ty, v_rad, v_tan, v_circ, speed_ratio;
 
-		if (target_filter >= 1 && i != target_filter)
+		if (target_filter >= 0 && i != target_filter)
+			continue;
+
+		/* Slingshot safety: ONLY allow Solar Orbit capture around the Star (i == 0)
+		 * when Autopilot explicitly targets the Star (target_filter == 0) OR manual
+		 * flight has the Star targeted (target_filter < 0 && selected_target == 0). */
+		if (i == 0 && target_filter != 0
+				&& !(target_filter < 0 && OrbitalSys.selected_target == 0))
 			continue;
 
 		dx = ship->x - b->x;
@@ -877,7 +986,7 @@ computeAutopilotCommand (ORBITAL_SHIP *ship,
 	 * 2. Inside r_orb * 2.2: protect periapsis angular momentum, shed excess speed
 	 *    retrograde if > 1.24 * v_circ_loc, else follow a single smooth circularization
 	 *    vector field until Orbit Lock engages! */
-	if (!is_slingshot_flyby && target_body_idx >= 1 && target_body_idx < OrbitalSys.num_bodies)
+	if (!is_slingshot_flyby && target_body_idx >= 0 && target_body_idx < OrbitalSys.num_bodies)
 	{
 		const ORBITAL_BODY *tb = &OrbitalSys.bodies[target_body_idx];
 		double rdx = ship->x - tb->x;
@@ -1102,10 +1211,10 @@ after_stage0b:
 			}
 
 			{
-				double bypass_spd = (dist < 900.0 && target_body_idx >= 1)
+				double bypass_spd = (dist < 900.0 && target_body_idx >= 0)
 						? clampd (dist * 0.32, 55.0, 220.0)
 						: 420.0;
-				if (!is_slingshot_flyby && target_body_idx >= 1)
+				if (!is_slingshot_flyby && target_body_idx >= 0)
 				{
 					double v2_stop = 2.0 * ship->max_accel * 0.45 * dist;
 					double min_v = 85.0;
@@ -1211,7 +1320,7 @@ after_stage0b:
 		/* Account for gravitational infall speed gain inside the target body's
 		 * immediate gravity well so low-thrust ships brake slightly earlier instead
 		 * of getting slingshotted past periapsis! */
-		if (!avoiding_obstacle && target_body_idx >= 1 && target_body_idx < OrbitalSys.num_bodies)
+		if (!avoiding_obstacle && target_body_idx >= 0 && target_body_idx < OrbitalSys.num_bodies)
 		{
 			const ORBITAL_BODY *tb = &OrbitalSys.bodies[target_body_idx];
 			double bd = hypot (ship->x - tb->x, ship->y - tb->y);
@@ -1243,19 +1352,29 @@ after_stage0b:
 		}
 
 		/* Don't double-count approach speed on top of an aim_v that already points
-		 * along the approach vector (ux, uy) during tangent orbital insertion! */
+		 * along the approach vector (ux, uy) during tangent orbital insertion or obstacle bypass! */
 		{
-			double ref_vx = 0.0, ref_vy = 0.0;
-			double aim_along, add_approach;
-			if (!avoiding_obstacle && target_body_idx >= 1 && target_body_idx < OrbitalSys.num_bodies)
+			double add_approach;
+			if (!avoiding_obstacle && target_body_idx >= 0 && target_body_idx < OrbitalSys.num_bodies)
 			{
-				ref_vx = OrbitalSys.bodies[target_body_idx].vx;
-				ref_vy = OrbitalSys.bodies[target_body_idx].vy;
+				double ref_vx = OrbitalSys.bodies[target_body_idx].vx;
+				double ref_vy = OrbitalSys.bodies[target_body_idx].vy;
+				double aim_along = (aim_vx - ref_vx) * ux + (aim_vy - ref_vy) * uy;
+				add_approach = (aim_along > 0.0)
+						? ((v_max_approach > aim_along) ? (v_max_approach - aim_along) : 0.0)
+						: v_max_approach;
 			}
-			aim_along = (aim_vx - ref_vx) * ux + (aim_vy - ref_vy) * uy;
-			add_approach = (aim_along > 0.0)
-					? ((v_max_approach > aim_along) ? (v_max_approach - aim_along) : 0.0)
-					: v_max_approach;
+			else if (avoiding_obstacle)
+			{
+				double aim_along = aim_vx * ux + aim_vy * uy;
+				add_approach = (aim_along > 0.0)
+						? ((v_max_approach > aim_along) ? (v_max_approach - aim_along) : 0.0)
+						: v_max_approach;
+			}
+			else
+			{
+				add_approach = v_max_approach;
+			}
 			des_vx = aim_vx + ux * add_approach;
 			des_vy = aim_vy + uy * add_approach;
 		}
@@ -1351,7 +1470,7 @@ after_stage0b:
 		 * supply the centripetal acceleration instead of thrusting outward against it,
 		 * and allow wider thrust alignment so slow-turning low-jet ships can still
 		 * brake cleanly through periapsis! */
-		if (!avoiding_obstacle && target_body_idx >= 1 && target_body_idx < OrbitalSys.num_bodies)
+		if (!avoiding_obstacle && target_body_idx >= 0 && target_body_idx < OrbitalSys.num_bodies)
 		{
 			const ORBITAL_BODY *tb = &OrbitalSys.bodies[target_body_idx];
 			double bdx = ship->x - tb->x;
@@ -1648,11 +1767,12 @@ stepOrbitLock (ORBITAL_SHIP *ship, double dt)
 	double dx, dy, dist, nx, ny, tx, ty;
 	double v_circ, radial_err;
 
-	if (ship->orbit_lock_body < 1 || ship->orbit_lock_body >= OrbitalSys.num_bodies)
+	if (ship->orbit_lock_body < 0 || ship->orbit_lock_body >= OrbitalSys.num_bodies)
 	{
 		ship->mode = ORBITAL_MODE_MANUAL;
 		ship->orbit_lock_body = -1;
 		ship->orbit_settled = FALSE;
+		ship->orbit_heading_offset = 0.0;
 		return;
 	}
 
@@ -1662,8 +1782,10 @@ stepOrbitLock (ORBITAL_SHIP *ship, double dt)
 	if (ship->orbit_settled)
 	{
 		/* True stable Keplerian circular orbit around (b->x, b->y) —
-		 * zero continual main thruster firing or RCS spam! */
+		 * zero continual main thruster firing or RCS spam; automatically holds
+		 * whatever orbit_heading_offset the player spun to relative to orbit direction! */
 		double omega = (v_circ / b->orbit_radius) * (double)ship->orbit_dir;
+		double tang_heading, desired_heading, h_err;
 		ship->orbit_angle = Orbital_WrapAngle (ship->orbit_angle + omega * dt);
 
 		nx = cos (ship->orbit_angle);
@@ -1676,9 +1798,24 @@ stepOrbitLock (ORBITAL_SHIP *ship, double dt)
 		ship->vx = b->vx + tx * v_circ;
 		ship->vy = b->vy + ty * v_circ;
 
-		ship->target_heading = atan2 (ty, tx);
-		ship->heading = ship->target_heading;
-		ship->ang_vel = omega;
+		tang_heading = atan2 (ty, tx);
+		desired_heading = Orbital_WrapAngle (tang_heading + ship->orbit_heading_offset);
+		ship->target_heading = desired_heading;
+
+		/* Co-rotate with the orbital frame and smoothly hold the chosen relative angle */
+		ship->heading = Orbital_WrapAngle (ship->heading + omega * dt);
+		h_err = Orbital_WrapAngle (desired_heading - ship->heading);
+		if (fabs (h_err) < 0.002)
+		{
+			ship->heading = desired_heading;
+			ship->ang_vel = omega;
+		}
+		else
+		{
+			double dh = h_err * (1.0 - exp (-14.0 * dt));
+			ship->heading = Orbital_WrapAngle (ship->heading + dh);
+			ship->ang_vel = omega + ((dt > 1e-6) ? (dh / dt) : 0.0);
+		}
 		ship->throttle = 0.0;
 		ship->rcs_cmd = 0;
 		return;
@@ -1686,8 +1823,7 @@ stepOrbitLock (ORBITAL_SHIP *ship, double dt)
 
 	/* Phase 1: Smooth polar circularization settle onto orbit_radius.
 	 * Once captured in Orbit Lock, orbital motion itself smoothly settles radius,
-	 * tangential speed, and heading along the orbit tangent without needing main
-	 * thrusters or turning jets (so even 0/0 hulls glide cleanly into orbit!). */
+	 * tangential speed, and relative heading without needing thrusters or jets. */
 	dx = ship->x - b->x;
 	dy = ship->y - b->y;
 	dist = hypot (dx, dy);
@@ -1712,7 +1848,7 @@ stepOrbitLock (ORBITAL_SHIP *ship, double dt)
 		double r_new = dist + (b->orbit_radius - dist) * blend_r;
 		double omega_new = omega_cur + (omega_circ - omega_cur) * blend_r;
 		double ang_new = Orbital_WrapAngle (ang + omega_new * dt);
-		double tang_heading, h_err, h_blend;
+		double tang_heading, desired_heading, h_err, dh;
 
 		nx = cos (ang_new);
 		ny = sin (ang_new);
@@ -1724,29 +1860,37 @@ stepOrbitLock (ORBITAL_SHIP *ship, double dt)
 		ship->vx = b->vx + tx * (fabs (omega_new) * r_new);
 		ship->vy = b->vy + ty * (fabs (omega_new) * r_new);
 
-		/* Orbit carries & aligns the ship's nose along the tangent — no thrusters or jets! */
+		/* Orbit carries the ship while tracking desired_heading = tangent + offset */
 		tang_heading = atan2 (ty, tx);
-		h_err = Orbital_WrapAngle (tang_heading - ship->heading);
-		h_blend = 1.0 - exp (-6.0 * dt);
-		ship->target_heading = tang_heading;
-		ship->heading = Orbital_WrapAngle (ship->heading + omega_new * dt + h_err * h_blend);
-		ship->ang_vel = omega_new;
+		desired_heading = Orbital_WrapAngle (tang_heading + ship->orbit_heading_offset);
+		ship->target_heading = desired_heading;
+		ship->heading = Orbital_WrapAngle (ship->heading + omega_new * dt);
+		h_err = Orbital_WrapAngle (desired_heading - ship->heading);
+		dh = h_err * (1.0 - exp (-8.0 * dt));
+		ship->heading = Orbital_WrapAngle (ship->heading + dh);
+		ship->ang_vel = omega_new + ((dt > 1e-6) ? (dh / dt) : 0.0);
 		ship->throttle = 0.0;
 		ship->rcs_cmd = 0;
 
 		radial_err = b->orbit_radius - r_new;
-		if (fabs (radial_err) < 1.5 && fabs (h_err) < 0.04)
+		if (fabs (radial_err) < 0.20)
 		{
 			ship->orbit_settled = TRUE;
 			ship->orbit_angle = ang_new;
-			ship->heading = tang_heading;
-			ship->ang_vel = omega_circ;
+			ship->x = b->x + nx * b->orbit_radius;
+			ship->y = b->y + ny * b->orbit_radius;
+			if (fabs (h_err) < 0.04)
+			{
+				ship->heading = desired_heading;
+				ship->ang_vel = omega_circ;
+			}
 		}
 	}
 }
 
 /* Auto-stationary Lagrange Point Lock: smoothly damps relative velocity to zero
- * at the L1 null (co-moving with orbiting bodies) and holds silently once settled. */
+ * at the Lagrange pocket (L1/L2/L4/L5, co-moving with orbiting bodies) and holds
+ * silently once settled. */
 static void
 stepLagrangeLock (ORBITAL_SHIP *ship, double dt)
 {
@@ -1761,8 +1905,10 @@ stepLagrangeLock (ORBITAL_SHIP *ship, double dt)
 	}
 
 	lp = &OrbitalSys.lagrange[ship->lagrange_lock_idx];
-	dx = lp->x - ship->x;
-	dy = lp->y - ship->y;
+	/* Account for lp advancing by lp->v * dt during Orbital_StepBodies() before
+	 * ship position updates, so fast-moving L2/L4/L5 pockets settle with zero lag. */
+	dx = lp->x - (ship->x + lp->vx * dt);
+	dy = lp->y - (ship->y + lp->vy * dt);
 	dist = hypot (dx, dy);
 	rvx = ship->vx - lp->vx;
 	rvy = ship->vy - lp->vy;
@@ -1781,7 +1927,7 @@ stepLagrangeLock (ORBITAL_SHIP *ship, double dt)
 		return;
 	}
 
-	/* Gentle exponential settle onto the moving L1 equilibrium point */
+	/* Gentle exponential settle onto the moving Lagrange equilibrium point */
 	rvx += (dx * 3.8 - rvx * 5.0) * dt;
 	rvy += (dy * 3.8 - rvy * 5.0) * dt;
 	ship->vx = lp->vx + rvx;
@@ -1815,10 +1961,10 @@ computeTrajectoryPrediction (void)
 			return;
 	}
 
-	/* When locked in orbit around a planet/moon, predict the true stabilized
+	/* When locked in orbit around a star/planet/moon, predict the true stabilized
 	 * orbital path around that body instead of uncontrolled multi-body drift. */
 	if (OrbitalSys.flagship.mode == ORBITAL_MODE_ORBIT_LOCK
-			&& OrbitalSys.flagship.orbit_lock_body >= 1
+			&& OrbitalSys.flagship.orbit_lock_body >= 0
 			&& OrbitalSys.flagship.orbit_lock_body < OrbitalSys.num_bodies)
 	{
 		const ORBITAL_BODY *b = &OrbitalSys.bodies[OrbitalSys.flagship.orbit_lock_body];
@@ -1885,7 +2031,8 @@ computeTrajectoryPrediction (void)
 				collide = TRUE;
 				break;
 			}
-			if (b_idx >= 1 && fabs (d - b->orbit_radius) <= b->orbit_radius * 0.16)
+			if ((b_idx >= 1 || OrbitalSys.selected_target == 0)
+					&& fabs (d - b->orbit_radius) <= b->orbit_radius * 0.16)
 			{
 				double v_circ = bodyCircularSpeed (b, d);
 				double nx = dx / d;
@@ -2254,6 +2401,8 @@ restoreBodiesFromPlan (const PLAN_BODY_SNAP *snap)
 		OrbitalSys.bodies[i].vx = snap[i].vx;
 		OrbitalSys.bodies[i].vy = snap[i].vy;
 	}
+	if (optOrbitingPlanets)
+		computeLagrangeNulls ();
 }
 
 static double
@@ -2703,16 +2852,160 @@ stepAutopilotWithPlan (ORBITAL_SHIP *ship,
 	if (target_body == ORBITAL_TARGET_RIM)
 	{
 		double r = hypot (ship->x, ship->y);
-		double rx = (r > 1.0) ? (ship->x / r) : 0.0;
-		double ry = (r > 1.0) ? (ship->y / r) : 1.0;
-		double rim_x = rx * (ORBITAL_SYSTEM_RADIUS * 1.15);
-		double rim_y = ry * (ORBITAL_SYSTEM_RADIUS * 1.15);
-		computeAutopilotCommand (ship, rim_x, rim_y, rx * 280.0, ry * 280.0,
+		double rx = (r > 1.0) ? (ship->x / r) : cos (ship->heading);
+		double ry = (r > 1.0) ? (ship->y / r) : sin (ship->heading);
+		double esc_x = rx;
+		double esc_y = ry;
+		double v_out = ship->vx * rx + ship->vy * ry;
+		double v_est = (v_out > 260.0) ? v_out : 260.0;
+		int i;
+		int best_obs = -1;
+		double best_proj = 1e18;
+		double best_avoid_r = 0.0;
+		double best_px = 0.0, best_py = 0.0, best_perp = 0.0;
+
+		/* Gentle obstacle-avoidance deflection around any celestial body sitting
+		 * directly ahead of the outward escape ray (never reverses thrust!) */
+		for (i = 0; i < OrbitalSys.num_bodies; ++i)
+		{
+			const ORBITAL_BODY *b = &OrbitalSys.bodies[i];
+			double avoid_r = autopilotClearanceRadius (b, FALSE) + 60.0;
+			double proj0 = (b->x - ship->x) * rx + (b->y - ship->y) * ry;
+			double t_est, ox, oy, proj, px, py, perp;
+
+			if (proj0 <= -avoid_r * 0.25)
+				continue;
+
+			t_est = (proj0 > 0.0) ? clampd (proj0 / v_est, 0.0, 2.2) : 0.0;
+			ox = b->x + b->vx * t_est;
+			oy = b->y + b->vy * t_est;
+			proj = (ox - ship->x) * rx + (oy - ship->y) * ry;
+			if (proj <= 0.0)
+				continue;
+
+			px = ship->x + rx * proj - ox;
+			py = ship->y + ry * proj - oy;
+			perp = hypot (px, py);
+
+			if (perp < avoid_r && proj < best_proj)
+			{
+				best_obs = i;
+				best_proj = proj;
+				best_avoid_r = avoid_r;
+				best_px = px;
+				best_py = py;
+				best_perp = perp;
+			}
+		}
+
+		if (best_obs >= 0)
+		{
+			const ORBITAL_BODY *obs = &OrbitalSys.bodies[best_obs];
+			double tx = -ry;
+			double ty = rx;
+			double side_off = best_px * tx + best_py * ty;
+			double sgn;
+			double sx, sy;
+			double lat_need = best_avoid_r - best_perp;
+			double proj_eff = (best_proj > best_avoid_r * 0.55)
+					? best_proj : (best_avoid_r * 0.55);
+			double deflect_ratio = lat_need / proj_eff;
+
+			if (fabs (side_off) > 12.0)
+			{
+				sgn = (side_off >= 0.0) ? 1.0 : -1.0;
+			}
+			else
+			{
+				double rvx = ship->vx - obs->vx;
+				double rvy = ship->vy - obs->vy;
+				sgn = ((rvx * tx + rvy * ty) >= 0.0) ? 1.0 : -1.0;
+			}
+			sx = tx * sgn;
+			sy = ty * sgn;
+
+			if (v_out > 200.0 && best_proj < v_out * 2.5)
+			{
+				double urgency = clampd (1.0 + (v_out * 1.1) / (best_proj + best_avoid_r),
+						1.0, 2.8);
+				deflect_ratio *= urgency;
+			}
+			/* Cap lateral deflection (< ~55 deg) so escape burn ALWAYS stays outward */
+			deflect_ratio = clampd (deflect_ratio, 0.0, 1.40);
+
+			esc_x = rx + sx * deflect_ratio;
+			esc_y = ry + sy * deflect_ratio;
+		}
+
+		{
+			double desired_heading = atan2 (esc_y, esc_x);
+			double max_slew = shipHeadingSweepRate (ship) * dt;
+			double slew_err = Orbital_WrapAngle (desired_heading - ship->target_heading);
+			double align_err;
+
+			ship->target_heading = Orbital_WrapAngle (
+					ship->target_heading + clampd (slew_err, -max_slew, max_slew));
+
+			align_err = fabs (Orbital_WrapAngle (desired_heading - ship->heading));
+			if (align_err < AUTOPILOT_ALIGN_TOL)
+				*out_throttle = 1.0;
+		}
+		return;
+	}
+
+	if (ORBITAL_TARGET_IS_LAGRANGE (target_body))
+	{
+		int lidx = ORBITAL_TARGET_LAGRANGE_IDX (target_body);
+		const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[lidx];
+		double aim_x = lp->x;
+		double aim_y = lp->y;
+		double aim_vx = optOrbitingPlanets ? lp->vx : 0.0;
+		double aim_vy = optOrbitingPlanets ? lp->vy : 0.0;
+
+		/* When planets orbit, lead the co-moving Lagrange point smoothly on long legs */
+		if (optOrbitingPlanets && lp->body_b >= 1 && lp->body_b < OrbitalSys.num_bodies)
+		{
+			double dx = lp->x - ship->x;
+			double dy = lp->y - ship->y;
+			double dist = hypot (dx, dy);
+			if (dist > ORBITAL_LAGRANGE_SNAP_RADIUS * 3.0)
+			{
+				const ORBITAL_BODY *b = &OrbitalSys.bodies[lp->body_b];
+				double v_close = (dx * (ship->vx - lp->vx) + dy * (ship->vy - lp->vy)) / dist;
+				double v_char = 0.52 * sqrt (ship->max_accel * dist);
+				double v_est = (v_char > v_close * 0.65) ? v_char : (v_close * 0.65);
+				double lead_blend = clampd ((dist - ORBITAL_LAGRANGE_SNAP_RADIUS * 3.0)
+						/ (ORBITAL_LAGRANGE_SNAP_RADIUS * 6.0), 0.0, 1.0);
+				double t_go;
+				if (v_est < 52.0) v_est = 52.0;
+				if (v_est > AUTOPILOT_MAX_CRUISE * 0.72) v_est = AUTOPILOT_MAX_CRUISE * 0.72;
+				t_go = clampd ((dist / v_est) * lead_blend, 0.0, 120.0);
+
+				if (b->kind == ORBITAL_BODY_PLANET && b->orbit_dist > 1.0)
+				{
+					double omega = (b->x * b->vy - b->y * b->vx) / (b->orbit_dist * b->orbit_dist);
+					double lp_r = hypot (lp->x, lp->y);
+					double lp_ang = atan2 (lp->y, lp->x) + omega * t_go;
+					aim_x = cos (lp_ang) * lp_r;
+					aim_y = sin (lp_ang) * lp_r;
+					aim_vx = -sin (lp_ang) * lp_r * omega;
+					aim_vy = cos (lp_ang) * lp_r * omega;
+				}
+				else
+				{
+					double t_lin = clampd (t_go, 0.0, 8.0);
+					aim_x = lp->x + lp->vx * t_lin;
+					aim_y = lp->y + lp->vy * t_lin;
+				}
+			}
+		}
+
+		computeAutopilotCommand (ship, aim_x, aim_y, aim_vx, aim_vy,
 				-1, FALSE, dt, out_throttle);
 		return;
 	}
 
-	if (target_body < 1 || target_body >= OrbitalSys.num_bodies)
+	if (target_body < 0 || target_body >= OrbitalSys.num_bodies)
 		return;
 
 	/* Phase 1: Execute sequential MGA gravity-assist hops (1-hop or 2-hop chain) */
@@ -2901,6 +3194,8 @@ rolloutPlanCandidate (const PLAN_BODY_SNAP *snap,
 
 		/* Match Orbital_StepFlagship() order exactly: advance bodies FIRST for this frame */
 		applyBodiesAtPlanTime (snap, t + dt);
+		if (optOrbitingPlanets && ORBITAL_TARGET_IS_LAGRANGE (target_body))
+			computeLagrangeNulls ();
 
 		if (sim.bounce_timer > 0.0)
 		{
@@ -2911,7 +3206,21 @@ rolloutPlanCandidate (const PLAN_BODY_SNAP *snap,
 
 		if (target_body == ORBITAL_TARGET_RIM)
 		{
-			if (hypot (sim.x, sim.y) > ORBITAL_SYSTEM_RADIUS * 0.96)
+			if (hypot (sim.x, sim.y) > ORBITAL_SYSTEM_RADIUS * 1.02)
+			{
+				locked = TRUE;
+				break;
+			}
+		}
+		else if (ORBITAL_TARGET_IS_LAGRANGE (target_body))
+		{
+			int lidx = ORBITAL_TARGET_LAGRANGE_IDX (target_body);
+			const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[lidx];
+			double lp_vx = optOrbitingPlanets ? lp->vx : 0.0;
+			double lp_vy = optOrbitingPlanets ? lp->vy : 0.0;
+			if (sim.bounce_timer <= 0.0
+					&& hypot (sim.x - lp->x, sim.y - lp->y) < ORBITAL_LAGRANGE_SNAP_RADIUS
+					&& hypot (sim.vx - lp_vx, sim.vy - lp_vy) <= LAGRANGE_SNAP_MAX_SPEED)
 			{
 				locked = TRUE;
 				break;
@@ -2990,6 +3299,8 @@ rolloutPlanCandidate (const PLAN_BODY_SNAP *snap,
 	}
 
 	applyBodiesAtPlanTime (snap, t);
+	if (optOrbitingPlanets && ORBITAL_TARGET_IS_LAGRANGE (target_body))
+		computeLagrangeNulls ();
 	out_plan->valid = TRUE;
 	out_plan->locked_at_end = locked;
 	out_plan->eta_sec = t;
@@ -3001,10 +3312,16 @@ rolloutPlanCandidate (const PLAN_BODY_SNAP *snap,
 	}
 	syncPlanSummary (out_plan);
 
-	if (target_body >= 1 && target_body < OrbitalSys.num_bodies)
+	if (target_body >= 0 && target_body < OrbitalSys.num_bodies)
 	{
 		out_plan->intercept_x = OrbitalSys.bodies[target_body].x;
 		out_plan->intercept_y = OrbitalSys.bodies[target_body].y;
+	}
+	else if (ORBITAL_TARGET_IS_LAGRANGE (target_body))
+	{
+		int lidx = ORBITAL_TARGET_LAGRANGE_IDX (target_body);
+		out_plan->intercept_x = OrbitalSys.lagrange[lidx].x;
+		out_plan->intercept_y = OrbitalSys.lagrange[lidx].y;
 	}
 	else
 	{
@@ -3085,15 +3402,22 @@ computeBestFlightPlan (int target_body)
 	if (!OrbitalSys.initialized)
 		return;
 	if (target_body != ORBITAL_TARGET_RIM
-			&& (target_body < 1 || target_body >= OrbitalSys.num_bodies))
+			&& !ORBITAL_TARGET_IS_LAGRANGE (target_body)
+			&& (target_body < 0 || target_body >= OrbitalSys.num_bodies))
 		return;
 
 	snapshotBodiesForPlan (snap);
 
-	if (target_body >= 1)
+	if (target_body >= 0 && target_body < OrbitalSys.num_bodies)
 	{
 		dist_to_target = hypot (OrbitalSys.bodies[target_body].x - OrbitalSys.flagship.x,
 				OrbitalSys.bodies[target_body].y - OrbitalSys.flagship.y);
+	}
+	else if (ORBITAL_TARGET_IS_LAGRANGE (target_body))
+	{
+		int lidx = ORBITAL_TARGET_LAGRANGE_IDX (target_body);
+		dist_to_target = hypot (OrbitalSys.lagrange[lidx].x - OrbitalSys.flagship.x,
+				OrbitalSys.lagrange[lidx].y - OrbitalSys.flagship.y);
 	}
 	else
 	{
@@ -3115,7 +3439,7 @@ computeBestFlightPlan (int target_body)
 
 	/* Evaluate Lambert/MGA 1-hop & 2-hop gravity-assist slingshots whenever flying a
 	 * meaningful cross-space leg (including maxed 11/8 ships!) */
-	if (target_body >= 1 && dist_to_target > 1100.0)
+	if (target_body >= 1 && target_body < OrbitalSys.num_bodies && dist_to_target > 1100.0)
 	{
 		int sl_list[3];
 		int sl_count = 0;
@@ -3329,6 +3653,7 @@ Orbital_InitSystem (BOOLEAN reentry)
 	OrbitalSys.fuel_accum = 0.0;
 	OrbitalSys.scoop_active = FALSE;
 	OrbitalSys.scoop_rate = 0.0;
+	OrbitalSys.manual_turn_optics_scale = 1.0;
 	Orbital_ClearNpcs ();
 
 	/* 0. Star at origin (0, 0) */
@@ -3534,13 +3859,29 @@ Orbital_InitSystem (BOOLEAN reentry)
 	if (reentry && OrbitalSys.saved_valid && OrbitalSys.saved_star == CurStarDescPtr)
 	{
 		OrbitalSys.flagship = OrbitalSys.saved_flagship;
+		OrbitalSys.flagship.turn_hold_time = 0.0;
+		OrbitalSys.flagship.turn_hold_dir = 0;
+		OrbitalSys.flagship.prev_brake_down = FALSE;
+		OrbitalSys.flagship.flip_rearm_timer = 0.0;
+		OrbitalSys.flagship.pending_flip_active = FALSE;
+		OrbitalSys.flagship.flip_is_return_toggle = FALSE;
+		OrbitalSys.flagship.flip_base_latched = FALSE;
+		OrbitalSys.flagship.flip_toggled_state = FALSE;
+		OrbitalSys.flagship.scoop_deploy_state = ORBITAL_SCOOP_STOWED;
+		OrbitalSys.flagship.scoop_deploy_timer = 0.0;
 		OrbitalSys.selected_target = OrbitalSys.saved_selected_target;
-		if (OrbitalSys.selected_target >= OrbitalSys.num_bodies)
+		if (OrbitalSys.selected_target != ORBITAL_TARGET_RIM
+				&& OrbitalSys.selected_target != ORBITAL_TARGET_NONE
+				&& !(OrbitalSys.selected_target >= 0
+						&& OrbitalSys.selected_target < OrbitalSys.num_bodies)
+				&& !ORBITAL_TARGET_IS_LAGRANGE (OrbitalSys.selected_target))
 			OrbitalSys.selected_target = (OrbitalSys.num_bodies > 1) ? 1 : ORBITAL_TARGET_RIM;
 	}
 	else
 	{
 		memset (&OrbitalSys.flagship, 0, sizeof (OrbitalSys.flagship));
+		OrbitalSys.flagship.scoop_deploy_state = ORBITAL_SCOOP_STOWED;
+		OrbitalSys.flagship.scoop_deploy_timer = 0.0;
 		OrbitalSys.flagship.x = (double)GLOBAL (ip_location.x) * ORBITAL_WORLD_SCALE;
 		OrbitalSys.flagship.y = (double)GLOBAL (ip_location.y) * ORBITAL_WORLD_SCALE;
 
@@ -3647,6 +3988,11 @@ Orbital_StepBodies (double dt)
 		{
 			OrbitalSys.bodies[i].vx = 0.0;
 			OrbitalSys.bodies[i].vy = 0.0;
+		}
+		for (i = 0; i < OrbitalSys.num_lagrange; ++i)
+		{
+			OrbitalSys.lagrange[i].vx = 0.0;
+			OrbitalSys.lagrange[i].vy = 0.0;
 		}
 		return;
 	}
@@ -3772,9 +4118,43 @@ Orbital_StepFlagship (double dt,
 		if (fs->lagrange_cooldown < 0.0)
 			fs->lagrange_cooldown = 0.0;
 	}
+	if (!(fs->pending_flip_active && fs->flip_is_return_toggle) && fs->flip_rearm_timer > 0.0)
+	{
+		fs->flip_rearm_timer -= dt;
+		if (fs->flip_rearm_timer < 0.0)
+			fs->flip_rearm_timer = 0.0;
+	}
+
+	/* Advance Dedicated Solar Scoop state machine (only valid in Solar Orbit around Star) */
+	if (fs->mode == ORBITAL_MODE_ORBIT_LOCK && fs->orbit_lock_body == 0)
+	{
+		if (fs->scoop_deploy_state == ORBITAL_SCOOP_DEPLOYING)
+		{
+			fs->scoop_deploy_timer += dt;
+			if (fs->scoop_deploy_timer + 1e-6 >= ORBITAL_SCOOP_DEPLOY_SEC)
+			{
+				fs->scoop_deploy_state = ORBITAL_SCOOP_DEPLOYED;
+				fs->scoop_deploy_timer = 0.0;
+			}
+		}
+		else if (fs->scoop_deploy_state == ORBITAL_SCOOP_UNDEPLOYING)
+		{
+			fs->scoop_deploy_timer += dt;
+			if (fs->scoop_deploy_timer + 1e-6 >= ORBITAL_SCOOP_UNDEPLOY_SEC)
+			{
+				fs->scoop_deploy_state = ORBITAL_SCOOP_STOWED;
+				fs->scoop_deploy_timer = 0.0;
+			}
+		}
+	}
+	else if (fs->scoop_deploy_state != ORBITAL_SCOOP_STOWED)
+	{
+		fs->scoop_deploy_state = ORBITAL_SCOOP_STOWED;
+		fs->scoop_deploy_timer = 0.0;
+	}
 
 	/* Track manual directional key inactivity for hands-off orbit insertion assist */
-	if (turn_left || turn_right || thrust_up || brake_down)
+	if (turn_left || turn_right || thrust_up || brake_down || fs->pending_flip_active)
 	{
 		fs->manual_idle_time = 0.0;
 		fs->assist_body = -1;
@@ -3802,16 +4182,24 @@ Orbital_StepFlagship (double dt,
 		OrbitalSys.plan.valid = FALSE;
 	}
 
-	/* Thrusting or braking breaks Orbit Lock or Lagrange Lock cleanly */
+	/* Thrusting or braking breaks Orbit Lock or Lagrange Lock cleanly
+	 * (blocked while Dedicated Solar Scoop is deploying/deployed/undeploying!) */
 	if ((thrust_up || brake_down)
 			&& (fs->mode == ORBITAL_MODE_ORBIT_LOCK
-			|| fs->mode == ORBITAL_MODE_LAGRANGE_LOCK))
+			|| fs->mode == ORBITAL_MODE_LAGRANGE_LOCK)
+			&& !(fs->mode == ORBITAL_MODE_ORBIT_LOCK && Orbital_IsScoopOrbitLocked ()))
 	{
 		if (fs->mode == ORBITAL_MODE_LAGRANGE_LOCK)
 			fs->lagrange_cooldown = LAGRANGE_ESCAPE_COOLDOWN;
+		else if (fs->mode == ORBITAL_MODE_ORBIT_LOCK)
+		{
+			fs->target_heading = fs->heading;
+			fs->ang_vel = 0.0;
+		}
 		fs->mode = ORBITAL_MODE_MANUAL;
 		fs->orbit_lock_body = -1;
 		fs->orbit_settled = FALSE;
+		fs->orbit_heading_offset = 0.0;
 		fs->lagrange_lock_idx = -1;
 	}
 
@@ -3822,14 +4210,111 @@ Orbital_StepFlagship (double dt,
 	if (!brake_down)
 		fs->brake_hold_time = 0.0;
 
+	/* Quick-tap Down 180-deg reverse-flip edge & steering cancel logic */
+	{
+		BOOLEAN brake_pressed = (BOOLEAN)(brake_down && !fs->prev_brake_down);
+		BOOLEAN brake_released = (BOOLEAN)(!brake_down && fs->prev_brake_down);
+		fs->prev_brake_down = brake_down;
+
+		if (fs->mode == ORBITAL_MODE_ORBIT_LOCK
+				|| fs->mode == ORBITAL_MODE_LAGRANGE_LOCK
+				|| fs->mode == ORBITAL_MODE_AUTOPILOT)
+		{
+			fs->pending_flip_active = FALSE;
+			fs->flip_is_return_toggle = FALSE;
+			fs->flip_base_latched = FALSE;
+			fs->flip_rearm_timer = 0.0;
+		}
+		else
+		{
+			/* Steering immediately cancels all pending flipping */
+			if (turn_left || turn_right)
+			{
+				if (fs->pending_flip_active)
+					fs->target_heading = fs->heading;
+				fs->pending_flip_active = FALSE;
+				fs->flip_is_return_toggle = FALSE;
+				fs->flip_base_latched = FALSE;
+				fs->flip_rearm_timer = 0.0;
+			}
+
+			/* Quick-tap return flip ONLY triggers when armed after complete deceleration
+			 * (or refreshed by a prior return-flip toggle), never mid-flight flip-and-burn! */
+			if (brake_pressed && !turn_left && !turn_right && fs->flip_rearm_timer > 0.0)
+			{
+				fs->flip_toggled_state = (BOOLEAN)!fs->flip_toggled_state;
+				fs->pending_flip_heading = Orbital_WrapAngle (
+						fs->flip_base_heading + (fs->flip_toggled_state ? M_PI : 0.0));
+				fs->pending_flip_active = TRUE;
+				fs->flip_is_return_toggle = TRUE;
+				fs->flip_base_latched = FALSE;
+				fs->flip_rearm_timer = 1.6;
+				fs->brake_hold_time = 0.0;
+			}
+
+			if (brake_released)
+			{
+				if (fs->flip_is_return_toggle && fs->pending_flip_active)
+				{
+					fs->flip_rearm_timer = 1.6;
+				}
+				else if (!turn_left && !turn_right && hypot (fs->vx, fs->vy) <= 15.0)
+				{
+					/* Complete deceleration reached: preserve latched pre-stop retrograde
+					 * heading if we flipped to stop, else record current heading. */
+					if (!fs->flip_base_latched)
+						fs->flip_base_heading = fs->heading;
+					fs->flip_base_latched = FALSE;
+					fs->flip_toggled_state = FALSE;
+					fs->flip_rearm_timer = 1.6;
+				}
+				else
+				{
+					/* Still moving: do NOT arm return flip (keep any mid-turn flip-and-burn active!) */
+					fs->flip_base_latched = FALSE;
+					fs->flip_rearm_timer = 0.0;
+				}
+			}
+		}
+	}
+
+	/* Update progressive precision tap-turn hold timer */
+	{
+		int want_dir = (turn_left && !turn_right) ? -1
+				: ((turn_right && !turn_left) ? 1 : 0);
+		if (want_dir != 0 && want_dir == fs->turn_hold_dir)
+		{
+			fs->turn_hold_time += dt;
+		}
+		else if (want_dir != 0)
+		{
+			fs->turn_hold_dir = want_dir;
+			fs->turn_hold_time = dt;
+		}
+		else
+		{
+			fs->turn_hold_dir = 0;
+			fs->turn_hold_time = 0.0;
+		}
+	}
+
 	/* 1. Mode execution */
 	if (fs->mode == ORBITAL_MODE_ORBIT_LOCK)
 	{
+		/* Let the player spin freely in orbit and hold that exact angle
+		 * relative to the orbital direction (planet-facing, outward, etc.) */
+		double sweep_rate = manualTurnSweepRate (fs);
+		if (turn_left)
+			fs->orbit_heading_offset = Orbital_WrapAngle (
+					fs->orbit_heading_offset - sweep_rate * dt);
+		if (turn_right)
+			fs->orbit_heading_offset = Orbital_WrapAngle (
+					fs->orbit_heading_offset + sweep_rate * dt);
 		stepOrbitLock (fs, dt);
 	}
 	else if (fs->mode == ORBITAL_MODE_LAGRANGE_LOCK)
 	{
-		double sweep_rate = shipHeadingSweepRate (fs);
+		double sweep_rate = manualTurnSweepRate (fs);
 		if (turn_left)
 			fs->target_heading = Orbital_WrapAngle (fs->target_heading - sweep_rate * dt);
 		if (turn_right)
@@ -3847,7 +4332,37 @@ Orbital_StepFlagship (double dt,
 				computeBestFlightPlan (ORBITAL_TARGET_RIM);
 			stepAutopilotWithPlan (fs, ORBITAL_TARGET_RIM, NULL, 0, &dummy_hop, dt, &auto_throttle);
 		}
-		else if (fs->autopilot_target >= 1 && fs->autopilot_target < OrbitalSys.num_bodies)
+		else if (ORBITAL_TARGET_IS_LAGRANGE (fs->autopilot_target))
+		{
+			int lidx = ORBITAL_TARGET_LAGRANGE_IDX (fs->autopilot_target);
+			const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[lidx];
+			double lp_vx = optOrbitingPlanets ? lp->vx : 0.0;
+			double lp_vy = optOrbitingPlanets ? lp->vy : 0.0;
+			double d_lp = hypot (fs->x - lp->x, fs->y - lp->y);
+			double v_lp = hypot (fs->vx - lp_vx, fs->vy - lp_vy);
+			if (fs->bounce_timer <= 0.0
+					&& d_lp < ORBITAL_LAGRANGE_SNAP_RADIUS
+					&& v_lp <= LAGRANGE_SNAP_MAX_SPEED)
+			{
+				fs->mode = ORBITAL_MODE_LAGRANGE_LOCK;
+				fs->lagrange_lock_idx = lidx;
+				fs->autopilot_target = ORBITAL_TARGET_NONE;
+				OrbitalSys.plan.valid = FALSE;
+				stepLagrangeLock (fs, dt);
+			}
+			else
+			{
+				int dummy_hop = 0;
+				if (!OrbitalSys.plan.valid
+						|| OrbitalSys.plan.target_body != fs->autopilot_target)
+				{
+					computeBestFlightPlan (fs->autopilot_target);
+				}
+				stepAutopilotWithPlan (fs, fs->autopilot_target,
+						NULL, 0, &dummy_hop, dt, &auto_throttle);
+			}
+		}
+		else if (fs->autopilot_target >= 0 && fs->autopilot_target < OrbitalSys.num_bodies)
 		{
 			int lock_dir = 1;
 			if (checkOrbitLockCandidate (fs, fs->autopilot_target, &lock_dir)
@@ -3857,6 +4372,7 @@ Orbital_StepFlagship (double dt,
 				fs->orbit_lock_body = fs->autopilot_target;
 				fs->orbit_settled = FALSE;
 				fs->orbit_dir = lock_dir;
+				fs->orbit_heading_offset = (M_PI * 0.5) * (double)lock_dir;
 				fs->autopilot_target = ORBITAL_TARGET_NONE;
 				OrbitalSys.plan.valid = FALSE;
 				stepOrbitLock (fs, dt);
@@ -3896,93 +4412,135 @@ Orbital_StepFlagship (double dt,
 	{
 		if (brake_down)
 		{
-			double speed = hypot (fs->vx, fs->vy);
-			double sweep_rate = shipHeadingSweepRate (fs);
 			fs->brake_hold_time += dt;
-			fs->mode = ORBITAL_MODE_RETRO_BRAKE;
 
-			if (fs->brake_hold_time < BRAKE_FLIP_HOLD_TIME
-					&& speed > 12.0 && speed <= RETRO_JET_MAX_SPEED)
+			if (fs->pending_flip_active && fs->flip_is_return_toggle
+					&& fs->brake_hold_time < BRAKE_FLIP_HOLD_TIME)
 			{
-				/* Short tap of Down: fire forward-facing retro jets to gently shed speed
-				 * WITHOUT flipping the ship around (allow steering if Left/Right held). */
-				double retro_a = fs->max_accel * RETRO_JET_ACCEL_RATIO;
-				double dv = retro_a * dt;
-				if (turn_left)
-					fs->target_heading = Orbital_WrapAngle (fs->target_heading - sweep_rate * dt);
-				if (turn_right)
-					fs->target_heading = Orbital_WrapAngle (fs->target_heading + sweep_rate * dt);
+				/* Quick-tap Down reverse-flip toggle: spin cleanly at max turn speed
+				 * without retro-jet / flip-and-burn override; hold main drive until aligned */
+				fs->mode = ORBITAL_MODE_MANUAL;
+				fs->target_heading = fs->pending_flip_heading;
 				stepFlyByWireAttitude (fs, dt);
-
-				fs->retro_rcs_firing = TRUE;
-				if (speed <= dv)
+				if (thrust_up
+						&& fabs (Orbital_WrapAngle (fs->pending_flip_heading - fs->heading)) < 0.30)
+					fs->throttle = 1.0;
+				if (fabs (Orbital_WrapAngle (fs->pending_flip_heading - fs->heading)) < 0.03
+						&& fabs (fs->ang_vel) < 0.25)
 				{
-					fs->vx = 0.0;
-					fs->vy = 0.0;
-				}
-				else
-				{
-					fs->vx -= (fs->vx / speed) * dv;
-					fs->vy -= (fs->vy / speed) * dv;
-				}
-			}
-			else if (speed > 12.0)
-			{
-				/* Sustained hold of Down: flip 180 deg retrograde and fire main thrusters */
-				double desired_retro = atan2 (-fs->vy, -fs->vx);
-				double slew_err = Orbital_WrapAngle (desired_retro - fs->target_heading);
-				double max_slew = sweep_rate * dt;
-				double align_err;
-
-				fs->target_heading = Orbital_WrapAngle (
-						fs->target_heading + clampd (slew_err, -max_slew, max_slew));
-				stepFlyByWireAttitude (fs, dt);
-				align_err = fabs (Orbital_WrapAngle (desired_retro - fs->heading));
-				if (align_err < RETRO_ALIGN_TOL)
-				{
-					fs->throttle = clampd (speed / (fs->max_accel * 0.25), 0.15, 1.0);
+					fs->pending_flip_active = FALSE;
+					fs->flip_is_return_toggle = FALSE;
 				}
 			}
 			else
 			{
-				double drift_x, drift_y, drift_mag;
-				Orbital_ComputeGravity (fs->x, fs->y, &gx, &gy);
-				drift_x = -gx - fs->vx * 5.0;
-				drift_y = -gy - fs->vy * 5.0;
-				drift_mag = hypot (drift_x, drift_y);
-				fs->retro_holding = TRUE;
+				double speed = hypot (fs->vx, fs->vy);
+				double sweep_rate = shipHeadingSweepRate (fs);
+				fs->pending_flip_active = FALSE;
+				fs->flip_is_return_toggle = FALSE;
+				fs->mode = ORBITAL_MODE_RETRO_BRAKE;
 
-				stepFlyByWireAttitude (fs, dt);
-
-				if (speed > 4.0 || hypot (gx, gy) > 25.0)
+				if (fs->brake_hold_time < BRAKE_FLIP_HOLD_TIME
+						&& speed > 12.0 && speed <= RETRO_JET_MAX_SPEED)
 				{
+					/* Short tap of Down: fire forward-facing retro jets to gently shed speed
+					 * WITHOUT flipping the ship around (allow steering if Left/Right held). */
+					double retro_a = fs->max_accel * RETRO_JET_ACCEL_RATIO;
+					double dv = retro_a * dt;
+					double man_rate = manualTurnSweepRate (fs);
+					if (turn_left)
+						fs->target_heading = Orbital_WrapAngle (fs->target_heading - man_rate * dt);
+					if (turn_right)
+						fs->target_heading = Orbital_WrapAngle (fs->target_heading + man_rate * dt);
+					stepFlyByWireAttitude (fs, dt);
+
+					fs->retro_rcs_firing = TRUE;
+					if (speed <= dv)
+					{
+						fs->vx = 0.0;
+						fs->vy = 0.0;
+					}
+					else
+					{
+						fs->vx -= (fs->vx / speed) * dv;
+						fs->vy -= (fs->vy / speed) * dv;
+					}
+				}
+				else if (speed > 12.0)
+				{
+					/* Sustained hold of Down (or > RETRO_JET_MAX_SPEED): flip 180 deg retrograde
+					 * and fire main thrusters; mark pending_flip_active so releasing Down mid-turn
+					 * still completes the full 180-deg turn cleanly at max turn speed! */
+					double desired_retro = atan2 (-fs->vy, -fs->vx);
+					double slew_err = Orbital_WrapAngle (desired_retro - fs->target_heading);
+					double max_slew = sweep_rate * dt;
 					double align_err;
-					fs->target_heading = atan2 (drift_y, drift_x);
-					align_err = fabs (Orbital_WrapAngle (fs->target_heading - fs->heading));
-					if (align_err < 0.45)
-						fs->throttle = clampd (drift_mag / fs->max_accel, 0.0, 0.65);
+
+					fs->pending_flip_active = TRUE;
+					fs->flip_is_return_toggle = FALSE;
+					fs->pending_flip_heading = desired_retro;
+					fs->flip_base_heading = desired_retro;
+					fs->flip_base_latched = TRUE;
+
+					fs->target_heading = Orbital_WrapAngle (
+							fs->target_heading + clampd (slew_err, -max_slew, max_slew));
+					stepFlyByWireAttitude (fs, dt);
+					align_err = fabs (Orbital_WrapAngle (desired_retro - fs->heading));
+					if (align_err < 0.03 && fabs (fs->ang_vel) < 0.25)
+						fs->pending_flip_active = FALSE;
+					if (align_err < RETRO_ALIGN_TOL)
+					{
+						fs->throttle = clampd (speed / (fs->max_accel * 0.25), 0.15, 1.0);
+					}
 				}
 				else
 				{
-					fs->vx *= 0.80;
-					fs->vy *= 0.80;
-					fs->vx -= gx * dt;
-					fs->vy -= gy * dt;
+					double drift_x, drift_y, drift_mag;
+					Orbital_ComputeGravity (fs->x, fs->y, &gx, &gy);
+					drift_x = -gx - fs->vx * 5.0;
+					drift_y = -gy - fs->vy * 5.0;
+					drift_mag = hypot (drift_x, drift_y);
+					fs->retro_holding = TRUE;
+
+					stepFlyByWireAttitude (fs, dt);
+
+					if (speed > 4.0 || hypot (gx, gy) > 25.0)
+					{
+						double align_err;
+						fs->target_heading = atan2 (drift_y, drift_x);
+						align_err = fabs (Orbital_WrapAngle (fs->target_heading - fs->heading));
+						if (align_err < 0.45)
+							fs->throttle = clampd (drift_mag / fs->max_accel, 0.0, 0.65);
+					}
+					else
+					{
+						fs->vx *= 0.80;
+						fs->vy *= 0.80;
+						fs->vx -= gx * dt;
+						fs->vy -= gy * dt;
+					}
 				}
 			}
 		}
 		else
 		{
-			double sweep_rate = shipHeadingSweepRate (fs);
+			double sweep_rate = manualTurnSweepRate (fs);
 
 			fs->mode = ORBITAL_MODE_MANUAL;
 
-			if (turn_left)
-				fs->target_heading = Orbital_WrapAngle (fs->target_heading - sweep_rate * dt);
-			if (turn_right)
-				fs->target_heading = Orbital_WrapAngle (fs->target_heading + sweep_rate * dt);
+			if (fs->pending_flip_active)
+			{
+				fs->target_heading = fs->pending_flip_heading;
+			}
+			else
+			{
+				if (turn_left)
+					fs->target_heading = Orbital_WrapAngle (fs->target_heading - sweep_rate * dt);
+				if (turn_right)
+					fs->target_heading = Orbital_WrapAngle (fs->target_heading + sweep_rate * dt);
+			}
 
-			if (thrust_up)
+			if (thrust_up && !fs->pending_flip_active)
 				fs->throttle = 1.0;
 
 			/* When coasting manually, check auto Orbit Lock, hands-off Orbit Assist
@@ -3992,16 +4550,21 @@ Orbital_StepFlagship (double dt,
 				int lock_dir = 1;
 				int filter_body = fs->assist_active ? fs->assist_body : -1;
 				int cand = checkOrbitLockCandidate (fs, filter_body, &lock_dir);
-				if (cand >= 1)
+				if (cand >= 0)
 				{
 					fs->mode = ORBITAL_MODE_ORBIT_LOCK;
 					fs->orbit_lock_body = cand;
 					fs->orbit_settled = FALSE;
 					fs->orbit_dir = lock_dir;
+					fs->orbit_heading_offset = (M_PI * 0.5) * (double)lock_dir;
 					fs->autopilot_target = ORBITAL_TARGET_NONE;
 					fs->assist_body = -1;
 					fs->assist_flash_timer = 0.0;
 					fs->assist_active = FALSE;
+					fs->pending_flip_active = FALSE;
+					fs->flip_is_return_toggle = FALSE;
+					fs->flip_base_latched = FALSE;
+					fs->flip_rearm_timer = 0.0;
 					OrbitalSys.selected_target = cand;
 				}
 				else if (fs->assist_active
@@ -4042,6 +4605,10 @@ Orbital_StepFlagship (double dt,
 						fs->assist_body = -1;
 						fs->assist_flash_timer = 0.0;
 						fs->assist_active = FALSE;
+						fs->pending_flip_active = FALSE;
+						fs->flip_is_return_toggle = FALSE;
+						fs->flip_base_latched = FALSE;
+						fs->flip_rearm_timer = 0.0;
 					}
 					else if (fs->manual_idle_time >= ASSIST_IDLE_DELAY)
 					{
@@ -4072,14 +4639,30 @@ Orbital_StepFlagship (double dt,
 			}
 
 			if (fs->mode == ORBITAL_MODE_MANUAL)
+			{
 				stepFlyByWireAttitude (fs, dt);
+				if (fs->pending_flip_active)
+				{
+					double flip_err = fabs (Orbital_WrapAngle (
+							fs->pending_flip_heading - fs->heading));
+					if (thrust_up && flip_err < 0.30)
+						fs->throttle = 1.0;
+					if (flip_err < 0.03 && fabs (fs->ang_vel) < 0.25)
+					{
+						fs->pending_flip_active = FALSE;
+						fs->flip_is_return_toggle = FALSE;
+					}
+				}
+			}
 		}
 	}
 
-	/* 2. Fuel consumption & passive solar-wind matter scoops */
+	/* 2. Fuel consumption & passive solar-wind / corona / gas-giant matter scoops */
 	{
 		double effective_accel = fs->max_accel;
-		double r_star = hypot (fs->x, fs->y);
+		double r_star = (OrbitalSys.num_bodies > 0)
+				? hypot (fs->x - OrbitalSys.bodies[0].x, fs->y - OrbitalSys.bodies[0].y)
+				: hypot (fs->x, fs->y);
 		DWORD max_fuel = GetFuelTankCapacity ();
 
 		if (!optInfiniteFuel && GLOBAL_SIS (FuelOnBoard) == 0 && fs->throttle > 0.0)
@@ -4092,8 +4675,44 @@ Orbital_StepFlagship (double dt,
 
 		if (!optInfiniteFuel && GLOBAL_SIS (FuelOnBoard) < max_fuel)
 		{
-			double wind_factor = 1.0 / (1.0 + (r_star / 950.0) * (r_star / 950.0));
-			double rate = SCOOP_BASE_RATE + SCOOP_SOLAR_BONUS * wind_factor;
+			double wind_factor = 1.0 / (1.0 + (r_star / 1200.0) * (r_star / 1200.0));
+			double corona_bonus = 0.0;
+			double gg_bonus = 0.0;
+			double rate;
+			int i;
+
+			if (OrbitalSys.num_bodies > 0)
+			{
+				double alt_star = r_star - OrbitalSys.bodies[0].surf_radius;
+				double corona_factor;
+				if (alt_star < 0.0)
+					alt_star = 0.0;
+				corona_factor = 1.0 / (1.0 + (alt_star / 260.0) * (alt_star / 260.0));
+				corona_bonus = SCOOP_CORONA_BONUS * corona_factor;
+			}
+
+			for (i = 1; i < OrbitalSys.num_bodies; ++i)
+			{
+				const ORBITAL_BODY *b = &OrbitalSys.bodies[i];
+				if (b->is_gas_giant)
+				{
+					double alt_gg = hypot (fs->x - b->x, fs->y - b->y) - b->surf_radius;
+					if (alt_gg < 0.0)
+						alt_gg = 0.0;
+					if (alt_gg < 700.0)
+					{
+						double gg_factor = 1.0 / (1.0 + (alt_gg / 110.0) * (alt_gg / 110.0));
+						double cand = SCOOP_GASGIANT_BONUS * gg_factor;
+						if (cand > gg_bonus)
+							gg_bonus = cand;
+					}
+				}
+			}
+
+			rate = SCOOP_BASE_RATE + SCOOP_SOLAR_BONUS * wind_factor
+					+ corona_bonus + gg_bonus;
+			if (fs->scoop_deploy_state == ORBITAL_SCOOP_DEPLOYED)
+				rate += SCOOP_DEDICATED_BONUS;
 			if (fs->throttle > 0.5)
 				rate *= 0.4;
 			OrbitalSys.scoop_active = TRUE;
@@ -4117,7 +4736,25 @@ Orbital_StepFlagship (double dt,
 				delta = (SDWORD)(max_fuel - GLOBAL_SIS (FuelOnBoard));
 
 			if (delta != 0)
+			{
 				DeltaSISGauges (0, delta, 0);
+				if (delta > 0)
+				{
+					GLOBAL_SIS (ScoopedFuelOnBoard) += (DWORD)delta;
+					if (GLOBAL_SIS (ScoopedFuelOnBoard) > GLOBAL_SIS (FuelOnBoard))
+						GLOBAL_SIS (ScoopedFuelOnBoard) = GLOBAL_SIS (FuelOnBoard);
+				}
+			}
+		}
+
+		if (fs->scoop_deploy_state == ORBITAL_SCOOP_DEPLOYED
+				&& !optInfiniteFuel
+				&& GLOBAL_SIS (FuelOnBoard) >= max_fuel)
+		{
+			fs->scoop_deploy_state = ORBITAL_SCOOP_UNDEPLOYING;
+			fs->scoop_deploy_timer = 0.0;
+			OrbitalSys.scoop_active = FALSE;
+			OrbitalSys.scoop_rate = 0.0;
 		}
 	}
 
@@ -4149,7 +4786,14 @@ Orbital_StepFlagship (double dt,
 		}
 	}
 
-	/* 4. Update nearest body, Jump Available status, and UQM globals */
+	/* 4. Update nearest body, live Bore-Sight target lock, Jump Available, and UQM globals */
+	if (OrbitalSys.boresight_mode && fs->mode != ORBITAL_MODE_AUTOPILOT)
+	{
+		int bs_hit = Orbital_FindBodyAlongHeading (0.095);
+		if (bs_hit >= 0)
+			OrbitalSys.selected_target = bs_hit;
+	}
+
 	OrbitalSys.nearest_body = 0;
 	OrbitalSys.nearest_dist = 1e9;
 	for (i = 1; i < OrbitalSys.num_bodies; ++i)
@@ -4199,26 +4843,35 @@ Orbital_StepFlagship (double dt,
 void
 Orbital_CycleTarget (int direction)
 {
-	int count = OrbitalSys.num_bodies - 1;
 	int cur = OrbitalSys.selected_target;
 
-	if (cur == ORBITAL_TARGET_NONE)
-	{
-		int locked = Orbital_GetLockedBody ();
-		if (locked >= 1)
-			cur = locked;
-	}
+	OrbitalSys.boresight_mode = FALSE;
 
-	if (count <= 0)
+	if (OrbitalSys.num_bodies <= 0)
 	{
 		OrbitalSys.selected_target = ORBITAL_TARGET_RIM;
 		return;
 	}
 
+	if (ORBITAL_TARGET_IS_LAGRANGE (cur) || cur >= ORBITAL_TARGET_LAGRANGE_BASE)
+	{
+		OrbitalSys.selected_target = (direction >= 0)
+				? ((OrbitalSys.num_bodies > 1) ? 1 : 0)
+				: (OrbitalSys.num_bodies - 1);
+		return;
+	}
+
+	if (cur == ORBITAL_TARGET_NONE)
+	{
+		int locked = Orbital_GetLockedBody ();
+		if (locked >= 0)
+			cur = locked;
+	}
+
 	if (direction >= 0)
 	{
 		if (cur == ORBITAL_TARGET_NONE || cur == ORBITAL_TARGET_RIM)
-			OrbitalSys.selected_target = 1;
+			OrbitalSys.selected_target = 0;
 		else if (cur + 1 < OrbitalSys.num_bodies)
 			OrbitalSys.selected_target = cur + 1;
 		else
@@ -4226,7 +4879,7 @@ Orbital_CycleTarget (int direction)
 	}
 	else
 	{
-		if (cur == ORBITAL_TARGET_NONE || cur == 1)
+		if (cur == ORBITAL_TARGET_NONE || cur == 0)
 			OrbitalSys.selected_target = ORBITAL_TARGET_RIM;
 		else if (cur == ORBITAL_TARGET_RIM)
 			OrbitalSys.selected_target = OrbitalSys.num_bodies - 1;
@@ -4235,14 +4888,129 @@ Orbital_CycleTarget (int direction)
 	}
 }
 
+/* Return the FIRST (nearest) selectable body or Lagrange point along the Flagship's
+ * current facing ray (NOT velocity vector): prioritizes direct ray intersections first,
+ * then nearest body/Lagrange point inside the tight forward bore-sight cone `max_cone_rad`. */
+int
+Orbital_FindBodyAlongHeading (double max_cone_rad)
+{
+	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+	double hx = cos (fs->heading);
+	double hy = sin (fs->heading);
+	int best_direct = ORBITAL_TARGET_NONE;
+	double best_direct_proj = 1e18;
+	int best_cone = ORBITAL_TARGET_NONE;
+	double best_cone_proj = 1e18;
+	double best_cone_ang = 1e18;
+	int i;
+
+	if (!OrbitalSys.initialized)
+		return ORBITAL_TARGET_NONE;
+
+	for (i = 0; i < OrbitalSys.num_bodies; ++i)
+	{
+		const ORBITAL_BODY *b = &OrbitalSys.bodies[i];
+		double dx = b->x - fs->x;
+		double dy = b->y - fs->y;
+		double proj = dx * hx + dy * hy;
+		double perp, ang, hit_r;
+
+		if (proj <= 1.0)
+			continue;
+
+		perp = fabs (dx * (-hy) + dy * hx);
+		hit_r = (b->orbit_radius > b->surf_radius) ? (b->orbit_radius * 1.15) : (b->surf_radius * 1.5);
+		if (perp <= hit_r)
+		{
+			if (proj < best_direct_proj)
+			{
+				best_direct_proj = proj;
+				best_direct = i;
+			}
+			continue;
+		}
+
+		ang = atan2 (perp, proj);
+		if (ang <= max_cone_rad)
+		{
+			/* Pick the FIRST (nearest) body along the facing cone; break close ties by angle */
+			if (proj < best_cone_proj * 0.92
+					|| (proj <= best_cone_proj * 1.08 && ang < best_cone_ang))
+			{
+				best_cone_proj = proj;
+				best_cone_ang = ang;
+				best_cone = i;
+			}
+		}
+	}
+
+	for (i = 0; i < OrbitalSys.num_lagrange; ++i)
+	{
+		const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[i];
+		double dx, dy, proj, perp, ang, hit_r;
+
+		if (fs->mode == ORBITAL_MODE_LAGRANGE_LOCK && fs->lagrange_lock_idx == i)
+			continue;
+
+		dx = lp->x - fs->x;
+		dy = lp->y - fs->y;
+		proj = dx * hx + dy * hy;
+
+		if (proj <= 1.0)
+			continue;
+
+		perp = fabs (dx * (-hy) + dy * hx);
+		hit_r = ORBITAL_LAGRANGE_SNAP_RADIUS * 1.4;
+		if (perp <= hit_r)
+		{
+			if (proj < best_direct_proj)
+			{
+				best_direct_proj = proj;
+				best_direct = ORBITAL_TARGET_MAKE_LAGRANGE (i);
+			}
+			continue;
+		}
+
+		ang = atan2 (perp, proj);
+		if (ang <= max_cone_rad)
+		{
+			if (proj < best_cone_proj * 0.92
+					|| (proj <= best_cone_proj * 1.08 && ang < best_cone_ang))
+			{
+				best_cone_proj = proj;
+				best_cone_ang = ang;
+				best_cone = ORBITAL_TARGET_MAKE_LAGRANGE (i);
+			}
+		}
+	}
+
+	if (best_direct >= 0)
+		return best_direct;
+	return best_cone;
+}
+
+void
+Orbital_ToggleBoresightMode (void)
+{
+	OrbitalSys.boresight_mode = (BOOLEAN)!OrbitalSys.boresight_mode;
+	if (OrbitalSys.boresight_mode)
+	{
+		int hit = Orbital_FindBodyAlongHeading (0.095);
+		if (hit >= 0)
+			OrbitalSys.selected_target = hit;
+	}
+}
+
 void
 Orbital_SetTarget (int body_index, BOOLEAN engage_autopilot)
 {
 	if (body_index == ORBITAL_TARGET_RIM
-			|| (body_index >= 1 && body_index < OrbitalSys.num_bodies))
+			|| (body_index >= 0 && body_index < OrbitalSys.num_bodies)
+			|| ORBITAL_TARGET_IS_LAGRANGE (body_index))
 	{
+		OrbitalSys.boresight_mode = FALSE;
 		OrbitalSys.selected_target = body_index;
-		if (engage_autopilot)
+		if (engage_autopilot && !Orbital_IsScoopOrbitLocked ())
 			Orbital_EngageAutopilot ();
 	}
 }
@@ -4250,15 +5018,33 @@ Orbital_SetTarget (int body_index, BOOLEAN engage_autopilot)
 void
 Orbital_EngageAutopilot (void)
 {
-	if (OrbitalSys.selected_target == ORBITAL_TARGET_NONE)
+	if (Orbital_IsScoopOrbitLocked ())
+		return;
+	if (OrbitalSys.selected_target != ORBITAL_TARGET_RIM
+			&& !(OrbitalSys.selected_target >= 0
+					&& OrbitalSys.selected_target < OrbitalSys.num_bodies)
+			&& !ORBITAL_TARGET_IS_LAGRANGE (OrbitalSys.selected_target))
 		return;
 	if (OrbitalSys.selected_target == OrbitalSys.flagship.orbit_lock_body
 			&& OrbitalSys.flagship.mode == ORBITAL_MODE_ORBIT_LOCK)
 		return;
+	if (ORBITAL_TARGET_IS_LAGRANGE (OrbitalSys.selected_target)
+			&& OrbitalSys.flagship.mode == ORBITAL_MODE_LAGRANGE_LOCK
+			&& OrbitalSys.flagship.lagrange_lock_idx
+					== ORBITAL_TARGET_LAGRANGE_IDX (OrbitalSys.selected_target))
+		return;
+
+	if (OrbitalSys.flagship.mode == ORBITAL_MODE_LAGRANGE_LOCK)
+		OrbitalSys.flagship.lagrange_cooldown = LAGRANGE_ESCAPE_COOLDOWN;
 
 	OrbitalSys.flagship.orbit_lock_body = -1;
 	OrbitalSys.flagship.orbit_settled = FALSE;
+	OrbitalSys.flagship.orbit_heading_offset = 0.0;
 	OrbitalSys.flagship.lagrange_lock_idx = -1;
+	OrbitalSys.flagship.pending_flip_active = FALSE;
+	OrbitalSys.flagship.flip_is_return_toggle = FALSE;
+	OrbitalSys.flagship.flip_base_latched = FALSE;
+	OrbitalSys.flagship.flip_rearm_timer = 0.0;
 	OrbitalSys.flagship.autopilot_target = OrbitalSys.selected_target;
 	OrbitalSys.flagship.mode = ORBITAL_MODE_AUTOPILOT;
 	computeBestFlightPlan (OrbitalSys.selected_target);
@@ -4282,7 +5068,7 @@ Orbital_FindBodyAtWorldPos (double wx, double wy, double pick_radius)
 	int best = ORBITAL_TARGET_NONE;
 	double best_d = 1e9;
 
-	for (i = 1; i < OrbitalSys.num_bodies; ++i)
+	for (i = 0; i < OrbitalSys.num_bodies; ++i)
 	{
 		const ORBITAL_BODY *b = &OrbitalSys.bodies[i];
 		double d = hypot (wx - b->x, wy - b->y);
@@ -4315,10 +5101,46 @@ Orbital_GetLockedBody (void)
 {
 	if (!OrbitalSys.initialized
 			|| OrbitalSys.flagship.mode != ORBITAL_MODE_ORBIT_LOCK
-			|| OrbitalSys.flagship.orbit_lock_body < 1
+			|| OrbitalSys.flagship.orbit_lock_body < 0
 			|| OrbitalSys.flagship.orbit_lock_body >= OrbitalSys.num_bodies)
 		return ORBITAL_TARGET_NONE;
 	return OrbitalSys.flagship.orbit_lock_body;
+}
+
+BOOLEAN
+Orbital_IsScoopOrbitLocked (void)
+{
+	return (BOOLEAN)(OrbitalSys.flagship.scoop_deploy_state != ORBITAL_SCOOP_STOWED);
+}
+
+BOOLEAN
+Orbital_ToggleSolarScoop (void)
+{
+	ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+
+	if (!OrbitalSys.initialized
+			|| fs->mode != ORBITAL_MODE_ORBIT_LOCK
+			|| fs->orbit_lock_body != 0)
+		return FALSE;
+
+	switch (fs->scoop_deploy_state)
+	{
+		case ORBITAL_SCOOP_STOWED:
+			if (!optInfiniteFuel
+					&& GLOBAL_SIS (FuelOnBoard) >= GetFuelTankCapacity ())
+				return FALSE;
+			fs->scoop_deploy_state = ORBITAL_SCOOP_DEPLOYING;
+			fs->scoop_deploy_timer = 0.0;
+			return TRUE;
+		case ORBITAL_SCOOP_DEPLOYED:
+		case ORBITAL_SCOOP_DEPLOYING:
+			fs->scoop_deploy_state = ORBITAL_SCOOP_UNDEPLOYING;
+			fs->scoop_deploy_timer = 0.0;
+			return TRUE;
+		case ORBITAL_SCOOP_UNDEPLOYING:
+			return TRUE;
+	}
+	return FALSE;
 }
 
 BOOLEAN

@@ -43,6 +43,7 @@
 #include <stdio.h>
 
 static StatMsgMode curMsgMode = SMM_DEFAULT;
+static BOOLEAN sis_fuel_expanded = FALSE;
 
 static const UNICODE *describeWeapon (BYTE moduleType);
 
@@ -1344,6 +1345,158 @@ DeltaSISGauges_crewDelta (SIZE crew_delta)
 	}
 }
 
+DWORD
+GetSellableFuelOnBoard (void)
+{
+	return (GLOBAL_SIS (FuelOnBoard) > GLOBAL_SIS (ScoopedFuelOnBoard))
+			? (GLOBAL_SIS (FuelOnBoard) - GLOBAL_SIS (ScoopedFuelOnBoard))
+			: 0;
+}
+
+BOOLEAN
+IsSISFuelExpandedDisplay (void)
+{
+	return sis_fuel_expanded;
+}
+
+static void
+formatExpandedFuelFigure (UNICODE *buf, size_t bufLen, DWORD rawFuel,
+		BOOLEAN allowInfinite)
+{
+	if (allowInfinite && optInfiniteFuel)
+	{
+		snprintf (buf, bufLen, "%s", STR_INFINITY_SIGN);
+	}
+	else if (!optWholeFuel)
+	{
+		snprintf (buf, bufLen, "%u",
+				(unsigned int)(rawFuel / FUEL_TANK_SCALE));
+	}
+	else
+	{
+		snprintf (buf, bufLen, "%.1f",
+				(double)rawFuel / (double)FUEL_TANK_SCALE);
+	}
+}
+
+void
+DrawSISFuelReadout (void)
+{
+	RECT r;
+	TEXT t;
+	UNICODE buf[16];
+	CONTEXT OldContext;
+	FONT OldFont;
+	Color OldColor;
+	FRAME OldFontEffect;
+	DWORD scooped;
+	DWORD sellable;
+
+	if (!sis_fuel_expanded)
+		return;
+
+	scooped = GLOBAL_SIS (ScoopedFuelOnBoard);
+	if (scooped > GLOBAL_SIS (FuelOnBoard))
+		scooped = GLOBAL_SIS (FuelOnBoard);
+	sellable = GLOBAL_SIS (FuelOnBoard) - scooped;
+
+	OldContext = SetContext (StatusContext);
+	OldFont = SetContextFont (TinyFont);
+	OldColor = SetContextForeGroundColor (BLACK_COLOR);
+	OldFontEffect = SetContextFontEffect (NULL);
+
+	BatchGraphics ();
+
+	// Clear black band between Captain's name divider and Flagship nose.
+	r.corner.x = RES_SCALE (2);
+	r.corner.y = RES_SCALE (20);
+	r.extent.width = STATUS_WIDTH - RES_SCALE (4);
+	r.extent.height = RES_SCALE (24);
+	DrawFilledRectangle (&r);
+
+	t.CharCount = (COUNT)~0;
+
+	// Row 1: Purchased station fuel (RED)
+	SetContextForeGroundColor (BUILD_COLOR_RGBA (0xE8, 0x30, 0x28, 0xFF));
+	t.baseline.x = RES_SCALE (4);
+	t.baseline.y = RES_SCALE (30);
+	t.align = ALIGN_LEFT;
+	t.pStr = "FUEL";
+	font_DrawText (&t);
+
+	formatExpandedFuelFigure (buf, sizeof buf, sellable, TRUE);
+	t.baseline.x = STATUS_WIDTH - RES_SCALE (4);
+	t.align = ALIGN_RIGHT;
+	t.pStr = buf;
+	font_DrawText (&t);
+
+	// Row 2: Scooped gas (YELLOW)
+	SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xE0, 0x38, 0xFF));
+	t.baseline.x = RES_SCALE (4);
+	t.baseline.y = RES_SCALE (39);
+	t.align = ALIGN_LEFT;
+	t.pStr = "GAS";
+	font_DrawText (&t);
+
+	formatExpandedFuelFigure (buf, sizeof buf, scooped, FALSE);
+	t.baseline.x = STATUS_WIDTH - RES_SCALE (4);
+	t.align = ALIGN_RIGHT;
+	t.pStr = buf;
+	font_DrawText (&t);
+
+	UnbatchGraphics ();
+
+	SetContextFontEffect (OldFontEffect);
+	SetContextForeGroundColor (OldColor);
+	SetContextFont (OldFont);
+	SetContext (OldContext);
+}
+
+void
+SetSISFuelExpandedDisplay (BOOLEAN expanded)
+{
+	BOOLEAN was_expanded = sis_fuel_expanded;
+
+	sis_fuel_expanded = expanded;
+	if (expanded)
+	{
+		DrawSISFuelReadout ();
+	}
+	else if (was_expanded)
+	{
+		RECT r;
+		CONTEXT OldContext;
+		FONT OldFont;
+		Color OldColor;
+		FRAME OldFontEffect;
+
+		OldContext = SetContext (StatusContext);
+		OldFont = SetContextFont (TinyFont);
+		OldColor = SetContextForeGroundColor (BLACK_COLOR);
+		OldFontEffect = SetContextFontEffect (NULL);
+
+		BatchGraphics ();
+		r.corner.x = RES_SCALE (2);
+		r.corner.y = RES_SCALE (20);
+		r.extent.width = STATUS_WIDTH - RES_SCALE (4);
+		r.extent.height = RES_SCALE (24);
+		DrawFilledRectangle (&r);
+
+		Draw_SIS ();
+		DrawFlagshipName (TRUE, FALSE);
+		DrawCaptainsName (FALSE);
+		if (FlagStatFrame)
+			DrawLanders ();
+		DeltaSISGauges (0, UNDEFINED_DELTA, 0);
+		UnbatchGraphics ();
+
+		SetContextFontEffect (OldFontEffect);
+		SetContextForeGroundColor (OldColor);
+		SetContextFont (OldFont);
+		SetContext (OldContext);
+	}
+}
+
 static void
 DeltaSISGauges_fuelDelta (SDWORD fuel_delta)
 {
@@ -1355,18 +1508,40 @@ DeltaSISGauges_fuelDelta (SDWORD fuel_delta)
 
 	if (fuel_delta == UNDEFINED_DELTA)
 		OldCoarseFuel = (DWORD)~0;
-	else {
+	else
+	{
+		OldCoarseFuel = (GLOBAL_SIS (FuelOnBoard)
+				/ (!optWholeFuel ? FUEL_TANK_SCALE : 1));
+		if (fuel_delta < 0)
+		{
+			DWORD spent = (DWORD)(-fuel_delta);
+			if (spent >= GLOBAL_SIS (ScoopedFuelOnBoard))
+				GLOBAL_SIS (ScoopedFuelOnBoard) = 0;
+			else
+				GLOBAL_SIS (ScoopedFuelOnBoard) -= spent;
+		}
 
-		OldCoarseFuel = (GLOBAL_SIS(FuelOnBoard) / (!optWholeFuel ? FUEL_TANK_SCALE : 1));
 		if (fuel_delta < 0
-				&& GLOBAL_SIS (FuelOnBoard) <= (DWORD)-fuel_delta) {
+				&& GLOBAL_SIS (FuelOnBoard) <= (DWORD)-fuel_delta)
+		{
 			GLOBAL_SIS (FuelOnBoard) = 0;
-		} else {
+		}
+		else
+		{
 			DWORD FuelCapacity = GetFuelTankCapacity ();
 			GLOBAL_SIS (FuelOnBoard) += fuel_delta;
 			if (GLOBAL_SIS (FuelOnBoard) > FuelCapacity)
 				GLOBAL_SIS (FuelOnBoard) = FuelCapacity;
 		}
+	}
+
+	if (GLOBAL_SIS (ScoopedFuelOnBoard) > GLOBAL_SIS (FuelOnBoard))
+		GLOBAL_SIS (ScoopedFuelOnBoard) = GLOBAL_SIS (FuelOnBoard);
+
+	if (sis_fuel_expanded)
+	{
+		DrawSISFuelReadout ();
+		return;
 	}
 
 	NewCoarseFuel = (GLOBAL_SIS(FuelOnBoard) / (!optWholeFuel ? FUEL_TANK_SCALE : 1));
@@ -1505,9 +1680,11 @@ DeltaSISGauges (SIZE crew_delta, SDWORD fuel_delta, int resunit_delta)
 
 	if (isUndefinedDelta (crew_delta, fuel_delta, resunit_delta))
 	{
-		DrawFlagshipName (TRUE, FALSE);
+		if (!sis_fuel_expanded)
+			DrawFlagshipName (TRUE, FALSE);
 		DrawCaptainsName (FALSE);
-		DrawLanders ();
+		if (!sis_fuel_expanded)
+			DrawLanders ();
 		DrawStorageBays (FALSE);
 	}
 
@@ -2055,9 +2232,21 @@ DrawFuelInFTanks (BOOLEAN isOutfit)
 {
 	RECT r;
 	const DWORD FuelVolume = GLOBAL_SIS (FuelOnBoard);
+	const DWORD ScoopedVolume =
+			(GLOBAL_SIS (ScoopedFuelOnBoard) <= FuelVolume)
+			? GLOBAL_SIS (ScoopedFuelOnBoard) : FuelVolume;
+	const DWORD PurchasedVolume = FuelVolume - ScoopedVolume;
+	const Color yellowOuter = BUILD_COLOR_RGBA (0xD8, 0xA4, 0x18, 0xFF);
+	const Color yellowInner = BUILD_COLOR_RGBA (0xFF, 0xE4, 0x38, 0xFF);
+	const Color yellowCenter = BUILD_COLOR_RGBA (0xFF, 0xF6, 0x9C, 0xFF);
 	DWORD capacity = GetFuelTankCapacity ();
 	DWORD volume;
 	Color c;
+	Color OldFG;
+	Color OldBG;
+
+	OldFG = SetContextForeGroundColor (BLACK_COLOR);
+	OldBG = SetContextBackGroundColor (BLACK_COLOR);
 
 	if (isOutfit)
 		c = BUILD_COLOR (MAKE_RGB15 (0x0B, 0x00, 0x00), 0x2E);
@@ -2072,11 +2261,19 @@ DrawFuelInFTanks (BOOLEAN isOutfit)
 	{
 		if (IS_HD && hdFuelFrame)
 		{
-			volume = GetFTankScreenPos (&r.corner);
+			const DWORD tank_start = GLOBAL_SIS (FuelOnBoard);
+			DWORD tank_end;
 
-			if (GLOBAL_SIS (FuelOnBoard) < FuelVolume)
+			volume = GetFTankScreenPos (&r.corner);
+			if (volume == 0)
+				break;
+			tank_end = tank_start + volume;
+
+			if (tank_start < FuelVolume)
 			{
 				STAMP s;
+				const int tank_h = (volume > 5000 ? 40 : 20);
+				int top_y;
 
 				s.origin.x = r.corner.x;
 				s.origin.y = 0;
@@ -2084,17 +2281,64 @@ DrawFuelInFTanks (BOOLEAN isOutfit)
 						volume > 5000 ? 0 : 1);
 				DrawStamp (&s);
 
-				GLOBAL_SIS (FuelOnBoard) += volume;
+				GLOBAL_SIS (FuelOnBoard) = tank_end;
+				top_y = -(GetFrameHot (s.frame).y);
 
-				if (GLOBAL_SIS (FuelOnBoard) > FuelVolume)
+				if (tank_end > FuelVolume)
 				{	// this tank is not full, draw rect on top
-					r.extent.width = RES_SCALE (5);
-					r.extent.height =
-							(GLOBAL_SIS (FuelOnBoard) - FuelVolume)
-							/ (FUEL_VOLUME_PER_ROW >> 2);
-					r.corner.y = -(GetFrameHot (s.frame).y);
-					SetContextForeGroundColor (c);
-					DrawFilledRectangle (&r);
+					int empty_h = (int)((tank_end - FuelVolume)
+							/ (FUEL_VOLUME_PER_ROW >> 2));
+					if (empty_h > tank_h)
+						empty_h = tank_h;
+					if (empty_h > 0)
+					{
+						r.extent.width = RES_SCALE (5);
+						r.extent.height = empty_h;
+						r.corner.y = top_y;
+						SetContextForeGroundColor (c);
+						DrawFilledRectangle (&r);
+					}
+				}
+
+				if (ScoopedVolume > 0
+						&& tank_end > PurchasedVolume
+						&& tank_start < FuelVolume)
+				{	// Draw yellow scooped gas on top of red purchased fuel
+					const DWORD y_vol_lo = (tank_start > PurchasedVolume)
+							? tank_start : PurchasedVolume;
+					const DWORD y_vol_hi = (tank_end < FuelVolume)
+							? tank_end : FuelVolume;
+					int py_top = top_y + (int)((tank_end - y_vol_hi)
+							/ (FUEL_VOLUME_PER_ROW >> 2));
+					int py_bot = top_y + (int)((tank_end - y_vol_lo)
+							/ (FUEL_VOLUME_PER_ROW >> 2));
+
+					if (py_top < top_y)
+						py_top = top_y;
+					if (py_bot > top_y + tank_h)
+						py_bot = top_y + tank_h;
+
+					if (py_bot > py_top)
+					{
+						RECT yr;
+
+						yr.corner.x = s.origin.x;
+						yr.corner.y = py_top;
+						yr.extent.width = RES_SCALE (5);
+						yr.extent.height = py_bot - py_top;
+						SetContextForeGroundColor (yellowOuter);
+						DrawFilledRectangle (&yr);
+
+						yr.corner.x = s.origin.x + RES_SCALE (1);
+						yr.extent.width = RES_SCALE (3);
+						SetContextForeGroundColor (yellowInner);
+						DrawFilledRectangle (&yr);
+
+						yr.corner.x = s.origin.x + RES_SCALE (2);
+						yr.extent.width = RES_SCALE (1);
+						SetContextForeGroundColor (yellowCenter);
+						DrawFilledRectangle (&yr);
+					}
 				}
 			}
 			else
@@ -2106,7 +2350,7 @@ DrawFuelInFTanks (BOOLEAN isOutfit)
 						// return exact corner
 				SetContextForeGroundColor (c);
 				DrawFilledRectangle (&r);
-				GLOBAL_SIS (FuelOnBoard) += volume;
+				GLOBAL_SIS (FuelOnBoard) = tank_end;
 			}
 		}
 		else
@@ -2114,14 +2358,28 @@ DrawFuelInFTanks (BOOLEAN isOutfit)
 			GetFTankScreenPos (&r.corner);
 			if (GLOBAL_SIS (FuelOnBoard) < FuelVolume)
 			{	// If we're less than the fuel level, draw fuel.
-				r.extent.width = RES_SCALE (5);
-				DrawFilledRectangle (&r);
+				if (ScoopedVolume > 0
+						&& GLOBAL_SIS (FuelOnBoard) >= PurchasedVolume)
+				{	// Scooped gas portion (burned first): vivid yellow
+					r.extent.width = RES_SCALE (5);
+					SetContextForeGroundColor (yellowOuter);
+					DrawFilledRectangle (&r);
 
-				r.extent.width = RES_SCALE (3);
-				r.corner.x += RES_SCALE (1);
+					r.extent.width = RES_SCALE (3);
+					r.corner.x += RES_SCALE (1);
+					SetContextForeGroundColor (yellowInner);
+				}
+				else
+				{	// Purchased station fuel: classic red
+					r.extent.width = RES_SCALE (5);
+					DrawFilledRectangle (&r);
 
-				SetContextForeGroundColor (
-					SetContextBackGroundColor (BLACK_COLOR));
+					r.extent.width = RES_SCALE (3);
+					r.corner.x += RES_SCALE (1);
+
+					SetContextForeGroundColor (
+						SetContextBackGroundColor (BLACK_COLOR));
+				}
 			}
 			else
 			{	// Otherwise, draw an empty bar.
@@ -2133,6 +2391,8 @@ DrawFuelInFTanks (BOOLEAN isOutfit)
 		}
 	}
 	GLOBAL_SIS (FuelOnBoard) = FuelVolume;
+	SetContextBackGroundColor (OldBG);
+	SetContextForeGroundColor (OldFG);
 }
 
 #define MAX_NUM_RECTS 5 // 5 flashing rects at once should be enough

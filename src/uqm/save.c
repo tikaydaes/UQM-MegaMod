@@ -860,6 +860,19 @@ SaveGame (COUNT which_game, SUMMARY_DESC *SummPtr, const char *name)
 
 		// Save out the Star Descriptor
 		SaveStarDesc (&SD, out_fp);
+
+		// Save out scooped fuel on board (optional chunk; backward-compatible)
+		{
+			DWORD scooped = GLOBAL_SIS (ScoopedFuelOnBoard);
+			if (scooped > GLOBAL_SIS (FuelOnBoard))
+				scooped = GLOBAL_SIS (FuelOnBoard);
+			if (scooped > 0)
+			{
+				write_32 (out_fp, SCOOP_FUEL_TAG);
+				write_32 (out_fp, 4);
+				write_32 (out_fp, scooped);
+			}
+		}
 		
 		res_CloseResFile (out_fp);
 		if (!io_ok)

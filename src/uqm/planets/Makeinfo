@@ -4,5 +4,5 @@ uqm_CFILES="calc.c cargo.c devices.c gentopo.c lander.c orbital_sim.c
 		pstarmap.c report.c roster.c scan.c solarsys.c surface.c"
 uqm_HFILES="elemdata.h flagship_vector.h generate.h lander.h lifeform.h
 		orbital_sim.h orbital_view.h plandata.h planets.h scan.h solarsys.h
-		sundata.h"
+		starbase_3d.h sundata.h"
 

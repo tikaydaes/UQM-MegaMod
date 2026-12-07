@@ -5,6 +5,7 @@
 
 #include "orbital_view.h"
 #include "flagship_vector.h"
+#include "starbase_3d.h"
 #include "../colors.h"
 #include "../controls.h"
 #include "../globdata.h"
@@ -40,6 +41,64 @@ ORBITAL_VIEW_STATE OrbitalView;
 static int hovered_body = ORBITAL_TARGET_NONE;
 static BOOLEAN prev_mouse_left = FALSE;
 static BOOLEAN prev_mouse_right = FALSE;
+static BOOLEAN saved_bridge_view = FALSE;
+
+static double
+clampd (double v, double lo, double hi)
+{
+	if (v < lo) return lo;
+	if (v > hi) return hi;
+	return v;
+}
+
+static void
+formatLagrangeLabel (int lidx, char *buf, size_t sz)
+{
+	if (!buf || sz == 0)
+		return;
+	if (lidx >= 0 && lidx < OrbitalSys.num_lagrange)
+	{
+		const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[lidx];
+		int kind = (lp->kind == 1 || lp->kind == 2 || lp->kind == 4 || lp->kind == 5)
+				? (int)lp->kind : 1;
+		if (lp->body_b >= 1 && lp->body_b < OrbitalSys.num_bodies
+				&& OrbitalSys.bodies[lp->body_b].label[0] != '\0')
+		{
+			snprintf (buf, sz, "%s L%d", OrbitalSys.bodies[lp->body_b].label, kind);
+			return;
+		}
+		snprintf (buf, sz, "L%d", kind);
+		return;
+	}
+	snprintf (buf, sz, "LAGRANGE");
+}
+
+static BOOLEAN
+getSelectedTargetPosAndLabel (double *out_x, double *out_y,
+		char *label_buf, size_t label_sz)
+{
+	int tgt = OrbitalSys.selected_target;
+	if (tgt >= 0 && tgt < OrbitalSys.num_bodies)
+	{
+		const ORBITAL_BODY *tb = &OrbitalSys.bodies[tgt];
+		*out_x = tb->x;
+		*out_y = tb->y;
+		if (label_buf && label_sz > 0)
+			snprintf (label_buf, label_sz, "%s", tb->label);
+		return TRUE;
+	}
+	if (ORBITAL_TARGET_IS_LAGRANGE (tgt))
+	{
+		int lidx = ORBITAL_TARGET_LAGRANGE_IDX (tgt);
+		const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[lidx];
+		*out_x = lp->x;
+		*out_y = lp->y;
+		if (label_buf && label_sz > 0)
+			formatLagrangeLabel (lidx, label_buf, label_sz);
+		return TRUE;
+	}
+	return FALSE;
+}
 
 /* Three-regime dynamic camera zoom (SD pixels per OU; x4 in 4x HD):
  * 1. Deep interplanetary space: zooms WAY out (down to 0.022 SD px/OU, ~10,300 OU
@@ -48,9 +107,22 @@ static BOOLEAN prev_mouse_right = FALSE;
  *    SD px/OU (~1,450-1,800 OU across) so the planet AND all its moons stay in view.
  * 3. Locked in Orbit (ORBITAL_MODE_ORBIT_LOCK ONLY): zooms all the way in to
  *    0.50-0.64 SD px/OU right above the colossal native-HD planet surface! */
-#define ORBITAL_ZOOM_MIN_SD      0.022
-#define ORBITAL_ZOOM_APPROACH_SD 0.165
-#define ORBITAL_ZOOM_MAX_SD      0.64
+#define ORBITAL_ZOOM_MIN_SD         0.022
+#define ORBITAL_ZOOM_APPROACH_SD    0.165
+#define ORBITAL_ZOOM_MAX_SD         0.64
+#define ORBITAL_ZOOM_CLOSEUP_MAX_SD 12.0   /* Extreme ship close-up zoom (SD px/OU) */
+
+static double
+fullSystemZoomSD (void)
+{
+	double half_min_sd = (double)((SIS_SCREEN_WIDTH < SIS_SCREEN_HEIGHT)
+			? SIS_SCREEN_WIDTH : SIS_SCREEN_HEIGHT)
+			/ (double)RES_SCALE (1) * 0.5;
+	double z = half_min_sd / (ORBITAL_SYSTEM_RADIUS * 1.08);
+	if (z < 0.0015)
+		z = 0.0015;
+	return z;
+}
 
 double
 OrbitalView_MaxPixelsPerOU (void)
@@ -61,12 +133,12 @@ OrbitalView_MaxPixelsPerOU (void)
 double
 OrbitalView_PixelsPerOU (void)
 {
-	double z = (OrbitalView.cam_zoom > 0.01) ? OrbitalView.cam_zoom : ORBITAL_ZOOM_MIN_SD;
+	double z = (OrbitalView.cam_zoom > 0.0005) ? OrbitalView.cam_zoom : fullSystemZoomSD ();
 	return z * (double)RES_SCALE (1);
 }
 
 static void
-computeDesiredCamera (double *out_zoom, double *out_cx, double *out_cy)
+computeAdaptiveCamera (double *out_zoom, double *out_cx, double *out_cy)
 {
 	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
 	double half_min_sd = (double)((SIS_SCREEN_WIDTH < SIS_SCREEN_HEIGHT)
@@ -79,20 +151,22 @@ computeDesiredCamera (double *out_zoom, double *out_cx, double *out_cy)
 	*out_cx = fs->x;
 	*out_cy = fs->y;
 
-	/* Regime 3: ONLY when locked into orbit, zoom right in above the planet/moon */
+	/* Regime 3: ONLY when locked into orbit, zoom right in above the star/planet/moon */
 	if (fs->mode == ORBITAL_MODE_ORBIT_LOCK
-			&& fs->orbit_lock_body >= 1
+			&& fs->orbit_lock_body >= 0
 			&& fs->orbit_lock_body < OrbitalSys.num_bodies)
 	{
 		const ORBITAL_BODY *lb = &OrbitalSys.bodies[fs->orbit_lock_body];
-		if (lb->is_gas_giant)
+		if (lb->kind == ORBITAL_BODY_STAR)
+			*out_zoom = 0.34;
+		else if (lb->is_gas_giant)
 			*out_zoom = 0.50;
 		else if (lb->kind == ORBITAL_BODY_MOON)
 			*out_zoom = 0.64;
 		else
 			*out_zoom = 0.58;
 
-		/* Frame the Flagship flying right above the towering planet curvature */
+		/* Frame the Flagship flying right above the towering body curvature */
 		*out_cx = fs->x * 0.64 + lb->x * 0.36;
 		*out_cy = fs->y * 0.64 + lb->y * 0.36;
 		return;
@@ -152,11 +226,53 @@ computeDesiredCamera (double *out_zoom, double *out_cx, double *out_cy)
 	}
 }
 
+static void
+computeDesiredCamera (double *out_zoom, double *out_cx, double *out_cy)
+{
+	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+	double z_full = fullSystemZoomSD ();
+	double z_mod = (OrbitalView.zoom_mod > 1e-6) ? OrbitalView.zoom_mod : 1.0;
+	double base_z, cx, cy, z_final;
+
+	computeAdaptiveCamera (&base_z, &cx, &cy);
+	z_final = base_z * z_mod;
+	if (z_final < z_full)
+		z_final = z_full;
+	if (z_final > ORBITAL_ZOOM_CLOSEUP_MAX_SD)
+		z_final = ORBITAL_ZOOM_CLOSEUP_MAX_SD;
+
+	/* When zoomed far in beyond normal orbit lock, center cleanly on the Flagship */
+	if (z_final > ORBITAL_ZOOM_MAX_SD * 1.15)
+	{
+		double w_ship = log (z_final / (ORBITAL_ZOOM_MAX_SD * 1.15))
+				/ log (2.2 / (ORBITAL_ZOOM_MAX_SD * 1.15));
+		if (w_ship < 0.0) w_ship = 0.0;
+		if (w_ship > 1.0) w_ship = 1.0;
+		cx += (fs->x - cx) * w_ship;
+		cy += (fs->y - cy) * w_ship;
+	}
+	/* When zoomed far out toward full solar-system view, pan smoothly toward system center
+	 * so the entire solar system and outer Jump rim fit cleanly inside the viewport. */
+	else if (z_final < 0.009)
+	{
+		double w_sys = log (0.009 / z_final) / log (0.009 / z_full);
+		if (w_sys < 0.0) w_sys = 0.0;
+		if (w_sys > 1.0) w_sys = 1.0;
+		cx *= (1.0 - w_sys);
+		cy *= (1.0 - w_sys);
+	}
+
+	*out_zoom = z_final;
+	*out_cx = cx;
+	*out_cy = cy;
+}
+
 void
 OrbitalView_Init (void)
 {
 	double z, cx, cy;
 	memset (&OrbitalView, 0, sizeof (OrbitalView));
+	OrbitalView.zoom_mod = 1.0;
 	computeDesiredCamera (&z, &cx, &cy);
 	OrbitalView.cam_x = cx;
 	OrbitalView.cam_y = cy;
@@ -167,10 +283,52 @@ OrbitalView_Init (void)
 	OrbitalView.full_map_open = FALSE;
 	OrbitalView.map_hidden = FALSE;
 	OrbitalView.map_cycle_step = 0;
+	OrbitalView.bridge_view = saved_bridge_view;
+	OrbitalView.bridge_roll = 0.0;
 	OrbitalView.frame_tick = 0;
 	hovered_body = ORBITAL_TARGET_NONE;
 	prev_mouse_left = FALSE;
 	prev_mouse_right = FALSE;
+}
+
+void
+OrbitalView_ToggleBridgeView (void)
+{
+	OrbitalView.bridge_view = (BOOLEAN)!OrbitalView.bridge_view;
+	saved_bridge_view = OrbitalView.bridge_view;
+	OrbitalView.bridge_roll = 0.0;
+}
+
+void
+OrbitalView_AdjustZoom (double factor)
+{
+	double base_z, cx, cy;
+	double z_full = fullSystemZoomSD ();
+	double min_mod, max_mod;
+
+	if (!OrbitalSys.initialized || factor <= 0.0)
+		return;
+
+	if (OrbitalView.zoom_mod <= 1e-6)
+		OrbitalView.zoom_mod = 1.0;
+
+	computeAdaptiveCamera (&base_z, &cx, &cy);
+	if (base_z < 1e-6)
+		base_z = ORBITAL_ZOOM_MIN_SD;
+
+	min_mod = z_full / base_z;
+	max_mod = ORBITAL_ZOOM_CLOSEUP_MAX_SD / base_z;
+	OrbitalView.zoom_mod *= factor;
+	if (OrbitalView.zoom_mod < min_mod)
+		OrbitalView.zoom_mod = min_mod;
+	if (OrbitalView.zoom_mod > max_mod)
+		OrbitalView.zoom_mod = max_mod;
+}
+
+void
+OrbitalView_ResetZoom (void)
+{
+	OrbitalView.zoom_mod = 1.0;
 }
 
 void
@@ -413,6 +571,17 @@ drawClippedCircle (double cx, double cy, double r,
 			|| cy + r < (double)y0 || cy - r > (double)y1)
 		return;
 
+	/* Clamp stroke thickness relative to radius so small circles never turn square */
+	{
+		int max_thick = (int)floor (r * 0.35);
+		if (max_thick < 1)
+			max_thick = 1;
+		if ((int)thickness > max_thick)
+			thickness = (BYTE)max_thick;
+		if (thickness < 1)
+			thickness = 1;
+	}
+
 	if (r > 320.0)
 	{
 		double bx = (double)(x0 + x1) * 0.5;
@@ -477,10 +646,10 @@ drawClippedCircle (double cx, double cy, double r,
 		return;
 	}
 
-	/* High-resolution smooth circle tessellation (~5px max chord) */
-	segs = (int)floor ((2.0 * M_PI * r) / 5.0 + 0.5);
+	/* High-resolution smooth circle tessellation (~3px max chord) */
+	segs = (int)floor ((2.0 * M_PI * r) / 3.0 + 0.5);
 	if (segs < 48) segs = 48;
-	if (segs > 220) segs = 220;
+	if (segs > 240) segs = 240;
 	if (dashed && (segs & 1))
 		++segs;
 	step = (2.0 * M_PI) / (double)segs;
@@ -496,6 +665,92 @@ drawClippedCircle (double cx, double cy, double r,
 				cx + cos (a0) * r, cy + sin (a0) * r,
 				cx + cos (a1) * r, cy + sin (a1) * r,
 				x0, y0, x1, y1, thickness);
+	}
+}
+
+static void
+drawThinSmoothCircle (double cx, double cy, double r,
+		int x0, int y0, int x1, int y1, BOOLEAN dashed)
+{
+	int segs, i;
+	double step;
+
+	if (r < 1.0)
+		return;
+	if (cx + r < (double)x0 || cx - r > (double)x1
+			|| cy + r < (double)y0 || cy - r > (double)y1)
+		return;
+	if (r > 320.0)
+	{
+		drawClippedCircle (cx, cy, r, x0, y0, x1, y1, dashed, 1);
+		return;
+	}
+
+	segs = (int)floor ((2.0 * M_PI * r) / 2.5 + 0.5);
+	if (segs < 32) segs = 32;
+	if (segs > 240) segs = 240;
+	if (dashed && (segs & 1))
+		++segs;
+	step = (2.0 * M_PI) / (double)segs;
+
+	for (i = 0; i < segs; ++i)
+	{
+		double a0, a1;
+		if (dashed && (i & 1))
+			continue;
+		a0 = (double)i * step;
+		a1 = a0 + step;
+		drawClippedLine (
+				cx + cos (a0) * r, cy + sin (a0) * r,
+				cx + cos (a1) * r, cy + sin (a1) * r,
+				x0, y0, x1, y1, 1);
+	}
+}
+
+/* Soft-edged concentric 1px antialiased Slave Shield energy ring (never square at any zoom) */
+static void
+drawSlaveShieldRing (double cx, double cy, double r,
+		int x0, int y0, int x1, int y1)
+{
+	double outer_r;
+
+	if (r < 1.0)
+		return;
+	outer_r = (r >= 24.0) ? (r * 1.04 + 2.0) : (r + 2.0);
+	if (cx + outer_r < (double)x0 || cx - outer_r > (double)x1
+			|| cy + outer_r < (double)y0 || cy - outer_r > (double)y1)
+		return;
+
+	if (r < 14.0)
+	{
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x28, 0x58, 230));
+		drawThinSmoothCircle (cx, cy, r, x0, y0, x1, y1, FALSE);
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x50, 0x80, 95));
+		drawThinSmoothCircle (cx, cy, r + 1.0, x0, y0, x1, y1, FALSE);
+	}
+	else
+	{
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x50, 0x80, 90));
+		drawThinSmoothCircle (cx, cy, r - 1.0, x0, y0, x1, y1, FALSE);
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x28, 0x58, 245));
+		drawThinSmoothCircle (cx, cy, r, x0, y0, x1, y1, FALSE);
+		if (r >= 36.0)
+		{
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x28, 0x58, 180));
+			drawThinSmoothCircle (cx, cy, r + 1.0, x0, y0, x1, y1, FALSE);
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x60, 0x90, 85));
+			drawThinSmoothCircle (cx, cy, r + 2.0, x0, y0, x1, y1, FALSE);
+		}
+		else
+		{
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x60, 0x90, 85));
+			drawThinSmoothCircle (cx, cy, r + 1.0, x0, y0, x1, y1, FALSE);
+		}
+		if (r >= 24.0)
+		{
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x60, 0x90, 110));
+			drawThinSmoothCircle (cx, cy, r * 1.04, x0, y0, x1, y1, TRUE);
+		}
 	}
 }
 
@@ -537,7 +792,7 @@ drawClippedDisc (double cx, double cy, double r, int x0, int y0, int x1, int y1)
 			continue;
 		half_w = sqrt (span_sq);
 		lx = (int)floor (cx - half_w + 0.5);
-		rx = (int)floor (cx + half_w + 0.5);
+		rx = (int)ceil (cx + half_w - 0.5);
 		if (lx < x0) lx = x0;
 		if (rx > x1) rx = x1;
 		if (rx >= lx)
@@ -553,25 +808,41 @@ drawClippedDisc (double cx, double cy, double r, int x0, int y0, int x1, int y1)
 	}
 }
 
-/* Draw directional 3D sun terminator shadow + parent-planet lunar eclipse shadow
- * using alpha-blended scanlines directly over a textured planet/moon sphere! */
+/* Draw directional 3D sun terminator shadow (full/gibbous/quarter/crescent/backlit
+ * phases in camera space) + parent-planet lunar eclipse shadow using analytical
+ * O(1)-per-scanline horizontal bands over a textured planet/moon sphere! */
 static void
 drawDirectionalShadowAndEclipse (const ORBITAL_BODY *b,
-		int bx, int by, double r_px, double scale)
+		int bx, int by, double r_px, double scale,
+		double sun_lx, double sun_ly, double sun_lz,
+		BOOLEAN is_bridge, double cam_rx, double cam_ry)
 {
 	int w = SIS_SCREEN_WIDTH - 1;
 	int h = SIS_SCREEN_HEIGHT - 1;
 	int iy_start, iy_end, iy;
 	int step_y = (r_px > 120.0) ? 4 : ((r_px > 48.0) ? 2 : 1);
-	double dist_sun = hypot (b->x, b->y);
-	double sun_ux = (dist_sun > 1.0) ? (-b->x / dist_sun) : 1.0;
-	double sun_uy = (dist_sun > 1.0) ? (-b->y / dist_sun) : 0.0;
+	double l_mag = sqrt (sun_lx * sun_lx + sun_ly * sun_ly + sun_lz * sun_lz);
+	double p2;
 
 	/* Optional lunar eclipse geometry if this body is a moon */
 	BOOLEAN check_eclipse = FALSE;
 	double p_x = 0.0, p_y = 0.0, p_rad = 0.0;
 	double sh_ux = 1.0, sh_uy = 0.0; /* anti-solar unit axis from star through planet */
 	double sh_px = 0.0, sh_py = 1.0; /* perpendicular to shadow axis */
+
+	if (l_mag > 1e-6)
+	{
+		sun_lx /= l_mag;
+		sun_ly /= l_mag;
+		sun_lz /= l_mag;
+	}
+	else
+	{
+		sun_lx = 1.0;
+		sun_ly = 0.0;
+		sun_lz = 0.0;
+	}
+	p2 = sun_lx * sun_lx + sun_lz * sun_lz;
 
 	if (b->kind == ORBITAL_BODY_MOON && b->parent_index >= 1)
 	{
@@ -609,7 +880,7 @@ drawDirectionalShadowAndEclipse (const ORBITAL_BODY *b,
 		double span_sq = r_px * r_px - dy * dy;
 		double half_w;
 		int lx, rx;
-		double ny_norm;
+		double ny_norm, R_norm;
 
 		if (span_sq <= 0.0)
 			continue;
@@ -622,82 +893,136 @@ drawDirectionalShadowAndEclipse (const ORBITAL_BODY *b,
 			continue;
 
 		ny_norm = dy / r_px;
+		R_norm = half_w / r_px;
 
-		/* 1. Directional Sun Night-Side Terminator (smooth 3-band alpha ramp)
-		 * Solve nx * sun_ux + ny_norm * sun_uy = thresh on this scanline */
+		/* 1. Exact 3D Spherical Sun Terminator (4-band smooth dusk-to-night ramp)
+		 * Solves nx*Lx + ny*Ly + sqrt(R^2 - nx^2)*Lz < thresh analytically on [-R, R]! */
 		{
-			static const double thresholds[3] = { 0.14, -0.10, -0.34 };
-			static const BYTE alphas[3]       = { 68,   92,    112 };
+			static const double thresholds[4] = { 0.20, 0.04, -0.10, -0.26 };
+			static const BYTE alphas[4]       = { 60,   84,    108,   128 };
 			int band;
 
-			for (band = 0; band < 3; ++band)
+			for (band = 0; band < 4; ++band)
 			{
-				int sx0 = lx, sx1 = rx;
 				double thresh = thresholds[band];
+				double c = thresh - ny_norm * sun_ly;
+				double pts[4];
+				int n_pts = 0, seg_i;
 
-				if (fabs (sun_ux) < 1e-4)
+				pts[n_pts++] = -R_norm;
+				if (p2 > 1e-10)
 				{
-					/* Sun directly above or below: entire scanline is either lit or shaded */
-					if (ny_norm * sun_uy >= thresh)
-						continue;
-				}
-				else
-				{
-					double x_split = (double)bx + ((thresh - ny_norm * sun_uy) / sun_ux) * r_px;
-					if (sun_ux > 0.0)
+					double disc = p2 * R_norm * R_norm - c * c;
+					if (disc >= 0.0)
 					{
-						/* Sun is to the right (+X), so shadow is to the LEFT (x < x_split) */
-						int split_i = (int)floor (x_split + 0.5);
-						if (split_i < sx1) sx1 = split_i;
-					}
-					else
-					{
-						/* Sun is to the left (-X), so shadow is to the RIGHT (x > x_split) */
-						int split_i = (int)ceil (x_split);
-						if (split_i > sx0) sx0 = split_i;
+						double roots[2];
+						int nr = 0, ri;
+						if (fabs (sun_lz) < 1e-6)
+						{
+							double r0 = c / sun_lx;
+							if (r0 > -R_norm + 1e-6 && r0 < R_norm - 1e-6)
+								roots[nr++] = r0;
+						}
+						else
+						{
+							double sd = fabs (sun_lz) * sqrt (disc);
+							double r0 = (sun_lx * c - sd) / p2;
+							double r1 = (sun_lx * c + sd) / p2;
+							for (ri = 0; ri < 2; ++ri)
+							{
+								double rv = (ri == 0) ? r0 : r1;
+								if (rv > -R_norm + 1e-6 && rv < R_norm - 1e-6
+										&& sun_lz * (c - sun_lx * rv) >= -1e-7)
+									roots[nr++] = rv;
+							}
+							if (nr == 2 && roots[0] > roots[1])
+							{
+								double tmp = roots[0];
+								roots[0] = roots[1];
+								roots[1] = tmp;
+							}
+							if (nr == 2 && fabs (roots[1] - roots[0]) < 1e-6)
+								nr = 1;
+						}
+						for (ri = 0; ri < nr; ++ri)
+							pts[n_pts++] = roots[ri];
 					}
 				}
+				pts[n_pts++] = R_norm;
 
-				if (sx1 >= sx0)
+				for (seg_i = 0; seg_i + 1 < n_pts; ++seg_i)
 				{
-					RECT bar;
-					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x00, 0x02, 0x0A, alphas[band]));
-					bar.corner.x = (COORD)sx0;
-					bar.corner.y = (COORD)iy;
-					bar.extent.width = (COORD)(sx1 - sx0 + 1);
-					bar.extent.height = (COORD)step_y;
-					if (bar.corner.y + bar.extent.height > SIS_SCREEN_HEIGHT)
-						bar.extent.height = (COORD)(SIS_SCREEN_HEIGHT - bar.corner.y);
-					DrawFilledRectangle (&bar);
+					double u0 = pts[seg_i];
+					double u1 = pts[seg_i + 1];
+					double um = 0.5 * (u0 + u1);
+					double nz_sq = R_norm * R_norm - um * um;
+					double nz = (nz_sq > 0.0) ? sqrt (nz_sq) : 0.0;
+					double ndotl = sun_lx * um + ny_norm * sun_ly + sun_lz * nz;
+					if (ndotl < thresh)
+					{
+						int sx0 = (int)floor ((double)bx + u0 * r_px + 0.5);
+						int sx1 = (int)floor ((double)bx + u1 * r_px + 0.5);
+						if (sx0 < lx) sx0 = lx;
+						if (sx1 > rx) sx1 = rx;
+						if (sx1 >= sx0)
+						{
+							RECT bar;
+							SetContextForeGroundColor (BUILD_COLOR_RGBA (0x00, 0x02, 0x0A, alphas[band]));
+							bar.corner.x = (COORD)sx0;
+							bar.corner.y = (COORD)iy;
+							bar.extent.width = (COORD)(sx1 - sx0 + 1);
+							bar.extent.height = (COORD)step_y;
+							if (bar.corner.y + bar.extent.height > SIS_SCREEN_HEIGHT)
+								bar.extent.height = (COORD)(SIS_SCREEN_HEIGHT - bar.corner.y);
+							DrawFilledRectangle (&bar);
+						}
+					}
 				}
 			}
 		}
 
 		/* 2. Planetary Lunar Eclipse Shadow Cone cast onto this moon
-		 * Solved analytically into at most 3 horizontal scanline bands per row
-		 * (O(r_px) DCQ commands instead of O(r_px^2) per-cell rectangles!). */
+		 * Solved analytically into at most 3 horizontal scanline bands per row */
 		if (check_eclipse && scale > 1e-6)
 		{
 			static const double e_rad_mul[3] = { 1.12, 1.01, 0.90 };
 			static const BYTE e_alphas[3]    = { 60,   76,   116 };
-			double wy = b->y + dy / scale;
-			double c_perp = (b->x - p_x) * sh_px + (wy - p_y) * sh_py;
+			double c_perp, coeff_x;
+			double dv = is_bridge ? (dy / scale) : 0.0;
 			int eband;
+
+			if (is_bridge)
+			{
+				c_perp = (b->x - p_x) * sh_px + (b->y - p_y) * sh_py;
+				coeff_x = cam_rx * sh_px + cam_ry * sh_py;
+			}
+			else
+			{
+				double wy = b->y + dy / scale;
+				c_perp = (b->x - p_x) * sh_px + (wy - p_y) * sh_py;
+				coeff_x = sh_px;
+			}
 
 			for (eband = 0; eband < 3; ++eband)
 			{
 				double rad_lim = p_rad * e_rad_mul[eband];
+				double h_lim_sq = rad_lim * rad_lim - dv * dv;
+				double h_lim;
 				int ex0 = lx, ex1 = rx;
 
-				if (fabs (sh_px) < 1e-4)
+				if (h_lim_sq <= 0.0)
+					continue;
+				h_lim = sqrt (h_lim_sq);
+
+				if (fabs (coeff_x) < 1e-4)
 				{
-					if (fabs (c_perp) >= rad_lim)
+					if (fabs (c_perp) >= h_lim)
 						continue;
 				}
 				else
 				{
-					double u0 = (-rad_lim - c_perp) / sh_px;
-					double u1 = ( rad_lim - c_perp) / sh_px;
+					double u0 = (-h_lim - c_perp) / coeff_x;
+					double u1 = ( h_lim - c_perp) / coeff_x;
 					double u_lo = (u0 < u1) ? u0 : u1;
 					double u_hi = (u0 > u1) ? u0 : u1;
 					int i_lo = (int)ceil ((double)bx + u_lo * scale);
@@ -877,75 +1202,83 @@ getBestNativeSunFrame (void)
 
 /* Crisp native-HD procedural vector Precursor Starbase / Ruined Starbase
  * (replaces the 6x6 pixel ambient-023 blip with sharp 1280x960 vector architecture!) */
-static void
-drawVectorStarbase (int cx, int cy, double r_px, BOOLEAN destroyed)
+static void uqmFvFillPoly (void *ctx, const FV_Pt *pts, int count, FV_Color col);
+static void uqmFvStrokeLine (void *ctx, double x0, double y0, double x1, double y1,
+		double width, FV_Color col);
+static void uqmFvFillCircle (void *ctx, double cx, double cy, double radius, FV_Color col);
+
+/* Compute direct sunlight intensity [0.0..1.0] for an orbiting body/station
+ * considering planetary eclipse umbra (0.0) & penumbra (smooth ramp) behind its
+ * parent planet (or any closer planet along the anti-solar line). */
+static double
+computeBodyEclipseFactor (const ORBITAL_BODY *b)
 {
-	BYTE thick = (BYTE)RES_SCALE (1);
-	double rot = (double)OrbitalView.frame_tick * (destroyed ? 0.004 : 0.012);
-	int w = SIS_SCREEN_WIDTH - 1;
-	int h = SIS_SCREEN_HEIGHT - 1;
-	int k;
-	Color main_col = destroyed
-			? BUILD_COLOR_RGBA (0xA8, 0x64, 0x38, 0xFF)
-			: BUILD_COLOR_RGBA (0x60, 0xC8, 0xFF, 0xFF);
-	Color accent_col = destroyed
-			? BUILD_COLOR_RGBA (0xFF, 0x90, 0x30, 0xFF)
-			: BUILD_COLOR_RGBA (0xD8, 0xF4, 0xFF, 0xFF);
+	double sun_int = 1.0;
+	int i;
 
-	/* Outer octagonal orbital habitat ring */
-	SetContextForeGroundColor (main_col);
-	for (k = 0; k < 8; ++k)
-	{
-		double a0, a1;
-		if (destroyed && (k == 2 || k == 5))
-			continue; /* breached hull sections */
-		a0 = rot + (double)k * (M_PI / 4.0);
-		a1 = rot + (double)(k + 1) * (M_PI / 4.0);
-		drawViewportLine (
-				(double)cx + cos (a0) * r_px, (double)cy + sin (a0) * r_px,
-				(double)cx + cos (a1) * r_px, (double)cy + sin (a1) * r_px,
-				thick);
-		drawViewportLine (
-				(double)cx + cos (a0) * r_px * 0.78, (double)cy + sin (a0) * r_px * 0.78,
-				(double)cx + cos (a1) * r_px * 0.78, (double)cy + sin (a1) * r_px * 0.78,
-				thick);
-	}
+	if (!b || b->index <= 0)
+		return 1.0;
 
-	/* 4 structural docking spokes + docking bay pylons */
-	SetContextForeGroundColor (accent_col);
-	for (k = 0; k < 4; ++k)
+	for (i = 1; i < OrbitalSys.num_bodies; ++i)
 	{
-		double a = rot + (double)k * (M_PI * 0.5);
-		if (destroyed && k == 1)
+		const ORBITAL_BODY *p = &OrbitalSys.bodies[i];
+		double p_sun, sh_ux, sh_uy, sh_px, sh_py, proj, perp;
+		double r_umbra, r_penumbra;
+
+		if (i == b->index || p->is_special)
 			continue;
-		drawViewportLine (
-				(double)cx + cos (a) * r_px * 0.28, (double)cy + sin (a) * r_px * 0.28,
-				(double)cx + cos (a) * r_px * 1.12, (double)cy + sin (a) * r_px * 1.12,
-				thick);
-	}
+		p_sun = hypot (p->x, p->y);
+		if (p_sun <= 1.0)
+			continue;
 
-	/* Counter-rotating inner sensor hub & glowing Precursor core */
-	SetContextForeGroundColor (main_col);
-	drawClippedCircle ((double)cx, (double)cy, r_px * 0.42, 0, 0, w, h, FALSE, thick);
-	SetContextForeGroundColor (destroyed
-			? BUILD_COLOR_RGBA (0xFF, 0x58, 0x20, 0xFF)
-			: BUILD_COLOR_RGBA (0x40, 0xFF, 0xD8, 0xFF));
-	drawClippedDisc ((double)cx, (double)cy, r_px * 0.18, 0, 0, w, h);
+		sh_ux = p->x / p_sun;
+		sh_uy = p->y / p_sun;
+		proj = (b->x - p->x) * sh_ux + (b->y - p->y) * sh_uy;
+		if (proj <= 0.0)
+			continue;
 
-	/* Pulsing docking beacons */
-	if (((OrbitalView.frame_tick >> 3) & 1) == 0)
-	{
-		SetContextForeGroundColor (destroyed
-				? BUILD_COLOR_RGBA (0xFF, 0x40, 0x20, 0xFF)
-				: BRIGHT_GREEN_COLOR);
-		for (k = 0; k < 4; ++k)
+		sh_px = -sh_uy;
+		sh_py = sh_ux;
+		perp = fabs ((b->x - p->x) * sh_px + (b->y - p->y) * sh_py);
+		r_umbra = p->surf_radius * 0.90;
+		r_penumbra = p->surf_radius * 1.12;
+		if (perp < r_penumbra)
 		{
-			double a = rot + (double)k * (M_PI * 0.5);
-			int bx = (int)floor ((double)cx + cos (a) * r_px * 1.14 + 0.5);
-			int by = (int)floor ((double)cy + sin (a) * r_px * 1.14 + 0.5);
-			drawClippedDisc ((double)bx, (double)by, (double)RES_SCALE (2), 0, 0, w, h);
+			double f = (perp <= r_umbra) ? 0.0
+					: ((perp - r_umbra) / (r_penumbra - r_umbra));
+			if (f < sun_int)
+				sun_int = f;
 		}
 	}
+	return sun_int;
+}
+
+/* Authentic 3D solid-shaded Earth Starbase renderer (Top-Down & Bridge View)
+ * with live 3D Sun lighting, planetary eclipse dimming, axial spin, orbiting
+ * perspective, and breached Destroyed Starbase variant. */
+static void
+drawVectorStarbase (const ORBITAL_BODY *b, int cx, int cy, double r_px,
+		BOOLEAN destroyed, double view_yaw, double view_pitch, double cam_roll,
+		double sun_lx, double sun_ly, double sun_lz)
+{
+	FV_Ops ops = { NULL, uqmFvFillPoly, uqmFvStrokeLine, uqmFvFillCircle };
+	SB3D_Params sp;
+
+	sp.cx = (double)cx;
+	sp.cy = (double)cy;
+	sp.radius_px = r_px;
+	sp.spin = (double)OrbitalView.frame_tick * (destroyed ? 0.004 : 0.012);
+	sp.view_yaw = view_yaw;
+	sp.view_pitch = view_pitch;
+	sp.cam_roll = cam_roll;
+	sp.sun_lx = sun_lx;
+	sp.sun_ly = sun_ly;
+	sp.sun_lz = sun_lz;
+	sp.sun_intensity = computeBodyEclipseFactor (b);
+	sp.destroyed = destroyed ? 1 : 0;
+	sp.strobe_on = (((OrbitalView.frame_tick >> 4) & 1) == 0) ? 1 : 0;
+
+	Starbase3D_Draw (&ops, &sp);
 }
 
 /* ============================================================================
@@ -982,32 +1315,182 @@ drawWorldBodies (void)
 		drawClippedCircle ((double)px, (double)py, r_px, 0, 0, w, h, TRUE, thin);
 	}
 
-	/* 2. Natural L1 gravitational null ("Lagrange / Jump Pocket") markers */
+	/* 1b. Outer solar-system HyperSpace Jump rim ring when zoomed far out */
+	if (OrbitalView.cam_zoom < 0.016)
+	{
+		int sx0, sy0;
+		OrbitalView_WorldToScreen (0.0, 0.0, &sx0, &sy0);
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x24, 0x58, 0x70, 0xFF));
+		drawClippedCircle ((double)sx0, (double)sy0,
+				ORBITAL_SYSTEM_RADIUS * scale, 0, 0, w, h, TRUE, thin);
+	}
+
+	/* 2. Natural Lagrange L1 / L2 / L4 / L5 Jump Pocket markers */
 	for (i = 0; i < OrbitalSys.num_lagrange; ++i)
 	{
-		int lx, ly;
-		int d = RES_SCALE (4);
+		const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[i];
+		int kind = (lp->kind == 1 || lp->kind == 2 || lp->kind == 4 || lp->kind == 5)
+				? (int)lp->kind : 1;
+		BOOLEAN is_trojan = (BOOLEAN)(kind == 4 || kind == 5);
 		BOOLEAN is_llocked = (OrbitalSys.flagship.mode == ORBITAL_MODE_LAGRANGE_LOCK
 				&& OrbitalSys.flagship.lagrange_lock_idx == i);
+		BOOLEAN is_selected = (OrbitalSys.selected_target == ORBITAL_TARGET_MAKE_LAGRANGE (i));
+		double ship_dist = hypot (OrbitalSys.flagship.x - lp->x,
+				OrbitalSys.flagship.y - lp->y);
+		int lx, ly;
+		char ltag[64];
 
-		OrbitalView_WorldToScreen (OrbitalSys.lagrange[i].x, OrbitalSys.lagrange[i].y, &lx, &ly);
-		if (lx < -40 || lx > w + 40 || ly < -40 || ly > h + 40)
-			continue;
+		if (is_trojan)
+		{
+			BOOLEAN is_near = (BOOLEAN)(ship_dist <= 1800.0);
+			double r;
 
-		SetContextForeGroundColor (is_llocked
-				? BUILD_COLOR_RGBA (0x60, 0xFF, 0xE0, 0xFF)
-				: BUILD_COLOR_RGBA (0x28, 0xA8, 0xC8, 0xFF));
-		drawViewportLine (lx, ly - d, lx + d, ly, thin);
-		drawViewportLine (lx + d, ly, lx, ly + d, thin);
-		drawViewportLine (lx, ly + d, lx - d, ly, thin);
-		drawViewportLine (lx - d, ly, lx, ly - d, thin);
-		drawClippedCircle ((double)lx, (double)ly,
-				ORBITAL_LAGRANGE_SNAP_RADIUS * scale,
-				0, 0, w, h, TRUE, thin);
-		drawSmallText (lx, ly + d + RES_SCALE (8),
-				is_llocked ? "L1 LOCKED" : "L1 NULL",
-				is_llocked ? BRIGHT_GREEN_COLOR : BUILD_COLOR_RGBA (0x48, 0xCC, 0xE8, 0xFF),
-				ALIGN_CENTER);
+			if (!is_llocked && !is_selected && !is_near && OrbitalView.cam_zoom < 0.012)
+				continue;
+
+			OrbitalView_WorldToScreen (lp->x, lp->y, &lx, &ly);
+			if (lx < -40 || lx > w + 40 || ly < -40 || ly > h + 40)
+				continue;
+
+			r = (is_llocked || is_selected || is_near)
+					? ((double)RES_SCALE (4))
+					: ((double)RES_SCALE (1) * 2.5);
+			if (is_selected)
+				SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+			else if (is_llocked)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x60, 0xFF, 0xE0, 0xFF));
+			else if (is_near)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x34, 0xB8, 0xC4, 0xFF));
+			else
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x1C, 0x62, 0x74, 0xFF));
+
+			/* 3-segment equilateral triangle outline for L4/L5 Trojan pockets */
+			{
+				double tx0 = (double)lx;
+				double ty0 = (double)ly - r;
+				double tx1 = (double)lx + r * 0.866;
+				double ty1 = (double)ly + r * 0.5;
+				double tx2 = (double)lx - r * 0.866;
+				double ty2 = (double)ly + r * 0.5;
+				drawViewportLine (tx0, ty0, tx1, ty1, thin);
+				drawViewportLine (tx1, ty1, tx2, ty2, thin);
+				drawViewportLine (tx2, ty2, tx0, ty0, thin);
+			}
+
+			if (is_selected)
+			{
+				int br = (int)ceil (r) + RES_SCALE (4);
+				int arm = RES_SCALE (4);
+				SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+				drawViewportLine (lx - br, ly - br, lx - br + arm, ly - br, thin);
+				drawViewportLine (lx - br, ly - br, lx - br, ly - br + arm, thin);
+				drawViewportLine (lx + br, ly - br, lx + br - arm, ly - br, thin);
+				drawViewportLine (lx + br, ly - br, lx + br, ly - br + arm, thin);
+				drawViewportLine (lx - br, ly + br, lx - br + arm, ly + br, thin);
+				drawViewportLine (lx - br, ly + br, lx - br, ly + br - arm, thin);
+				drawViewportLine (lx + br, ly + br, lx + br - arm, ly + br, thin);
+				drawViewportLine (lx + br, ly + br, lx + br, ly + br - arm, thin);
+			}
+
+			if (is_llocked || is_selected || is_near)
+			{
+				int label_off = is_selected
+						? ((int)ceil (r) + RES_SCALE (4))
+						: (int)ceil (r);
+				drawClippedCircle ((double)lx, (double)ly,
+						ORBITAL_LAGRANGE_SNAP_RADIUS * scale,
+						0, 0, w, h, TRUE, thin);
+				if (is_selected)
+				{
+					char base_lbl[48];
+					formatLagrangeLabel (i, base_lbl, sizeof (base_lbl));
+					if (is_llocked)
+						snprintf (ltag, sizeof (ltag), "%s LOCKED", base_lbl);
+					else
+						snprintf (ltag, sizeof (ltag), "%s", base_lbl);
+				}
+				else if (is_llocked)
+					snprintf (ltag, sizeof (ltag), "L%d LOCKED", kind);
+				else
+					snprintf (ltag, sizeof (ltag), "L%d", kind);
+				drawSmallText (lx, ly + label_off + RES_SCALE (8), ltag,
+						(is_selected || is_llocked) ? BRIGHT_GREEN_COLOR
+							: BUILD_COLOR_RGBA (0x44, 0xB8, 0xC8, 0xFF),
+						ALIGN_CENTER);
+			}
+		}
+		else
+		{
+			BOOLEAN near_planet = (BOOLEAN)(ship_dist <= 1800.0);
+			int d = (OrbitalView.cam_zoom < 0.015 && !is_llocked && !is_selected)
+					? RES_SCALE (2) : RES_SCALE (4);
+
+			if (!near_planet && lp->body_b >= 1 && lp->body_b < OrbitalSys.num_bodies)
+			{
+				const ORBITAL_BODY *pb = &OrbitalSys.bodies[lp->body_b];
+				if (hypot (OrbitalSys.flagship.x - pb->x,
+						OrbitalSys.flagship.y - pb->y) < 2200.0)
+					near_planet = TRUE;
+			}
+
+			if (!is_llocked && !is_selected && OrbitalView.cam_zoom < 0.014 && !near_planet)
+				continue;
+
+			OrbitalView_WorldToScreen (lp->x, lp->y, &lx, &ly);
+			if (lx < -40 || lx > w + 40 || ly < -40 || ly > h + 40)
+				continue;
+
+			if (is_selected)
+				SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+			else if (is_llocked)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x60, 0xFF, 0xE0, 0xFF));
+			else
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x28, 0xA8, 0xC8, 0xFF));
+			drawViewportLine (lx, ly - d, lx + d, ly, thin);
+			drawViewportLine (lx + d, ly, lx, ly + d, thin);
+			drawViewportLine (lx, ly + d, lx - d, ly, thin);
+			drawViewportLine (lx - d, ly, lx, ly - d, thin);
+			drawClippedCircle ((double)lx, (double)ly,
+					ORBITAL_LAGRANGE_SNAP_RADIUS * scale,
+					0, 0, w, h, TRUE, thin);
+
+			if (is_selected)
+			{
+				int br = d + RES_SCALE (4);
+				int arm = RES_SCALE (4);
+				SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+				drawViewportLine (lx - br, ly - br, lx - br + arm, ly - br, thin);
+				drawViewportLine (lx - br, ly - br, lx - br, ly - br + arm, thin);
+				drawViewportLine (lx + br, ly - br, lx + br - arm, ly - br, thin);
+				drawViewportLine (lx + br, ly - br, lx + br, ly - br + arm, thin);
+				drawViewportLine (lx - br, ly + br, lx - br + arm, ly + br, thin);
+				drawViewportLine (lx - br, ly + br, lx - br, ly + br - arm, thin);
+				drawViewportLine (lx + br, ly + br, lx + br - arm, ly + br, thin);
+				drawViewportLine (lx + br, ly + br, lx + br, ly + br - arm, thin);
+			}
+
+			if (is_llocked || is_selected || OrbitalView.cam_zoom >= 0.018 || near_planet)
+			{
+				int label_off = is_selected ? (d + RES_SCALE (4)) : d;
+				if (is_selected)
+				{
+					char base_lbl[48];
+					formatLagrangeLabel (i, base_lbl, sizeof (base_lbl));
+					if (is_llocked)
+						snprintf (ltag, sizeof (ltag), "%s LOCKED", base_lbl);
+					else
+						snprintf (ltag, sizeof (ltag), "%s", base_lbl);
+				}
+				else if (is_llocked)
+					snprintf (ltag, sizeof (ltag), "L%d LOCKED", kind);
+				else
+					snprintf (ltag, sizeof (ltag), "L%d", kind);
+				drawSmallText (lx, ly + label_off + RES_SCALE (8), ltag,
+						(is_selected || is_llocked) ? BRIGHT_GREEN_COLOR
+							: BUILD_COLOR_RGBA (0x48, 0xCC, 0xE8, 0xFF),
+						ALIGN_CENTER);
+			}
+		}
 	}
 
 	/* 3. Celestial bodies with real scan textures, directional shadows, eclipses & icons */
@@ -1037,6 +1520,27 @@ drawWorldBodies (void)
 			/* Native high-resolution SunFrame (269x249 in HD!) + soft corona rings
 			 * with ZERO blocky upscaling */
 			FRAME best_sun = getBestNativeSunFrame ();
+			/* Coronal orbit capture ring when Star is orbited, targeted, hovered, or assisted */
+			if (is_locked || is_selected || is_hovered || is_assist)
+			{
+				if (is_locked)
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x40, 0xFF, 0x70, 0xFF));
+				else if (is_assist)
+				{
+					if (OrbitalSys.flagship.assist_active)
+						SetContextForeGroundColor (BUILD_COLOR_RGBA (0x50, 0xFF, 0xD8, 0xFF));
+					else if (assist_flash_on)
+						SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xE0, 0x40, 0xFF));
+					else
+						SetContextForeGroundColor (BUILD_COLOR_RGBA (0x68, 0x58, 0x20, 0xFF));
+				}
+				else
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x58, 0xD8, 0x98, 0xFF));
+
+				drawClippedCircle ((double)bx, (double)by, or_px, 0, 0, w, h,
+						(BOOLEAN)(!is_locked && !assist_flash_on),
+						(assist_flash_on && IS_HD) ? 2 : thin);
+			}
 			/* Soft translucent solar corona glow extending to full physical star radius */
 			SetContextForeGroundColor (BUILD_COLOR_RGBA (
 					b->fill_color.r, b->fill_color.g, b->fill_color.b, 38));
@@ -1081,12 +1585,17 @@ drawWorldBodies (void)
 
 			if (b->is_special)
 			{
-				/* Native HD vector Precursor Starbase (replaces 6x6 blip) or native 1:1 icon */
-				if (b->desc_copy.data_index == PRECURSOR_STARBASE
+				/* True 3D solid-shaded Earth/Precursor/Destroyed Starbase or native Sa-Matra */
+				if (b->desc_copy.data_index == HIERARCHY_STARBASE
+						|| b->desc_copy.data_index == PRECURSOR_STARBASE
 						|| b->desc_copy.data_index == DESTROYED_STARBASE)
 				{
-					drawVectorStarbase (bx, by, sr * 0.92,
-							(BOOLEAN)(b->desc_copy.data_index == DESTROYED_STARBASE));
+					double dist_sun = hypot (b->x, b->y);
+					double sun_ux = (dist_sun > 1.0) ? (-b->x / dist_sun) : 1.0;
+					double sun_uy = (dist_sun > 1.0) ? (-b->y / dist_sun) : 0.0;
+					drawVectorStarbase (b, bx, by, sr * 1.02,
+							(BOOLEAN)(b->desc_copy.data_index == DESTROYED_STARBASE),
+							0.25, 0.62, 0.0, sun_ux, sun_uy, 0.42);
 				}
 				else if (SpaceJunkFrame)
 				{
@@ -1107,6 +1616,10 @@ drawWorldBodies (void)
 				FRAME overlay = b->owns_orbit_tex ? b->desc_copy.orbit.ObjectFrame : 0;
 				double drawn_r = sr;
 
+				double dist_sun = hypot (b->x, b->y);
+				double sun_ux = (dist_sun > 1.0) ? (-b->x / dist_sun) : 1.0;
+				double sun_uy = (dist_sun > 1.0) ? (-b->y / dist_sun) : 0.0;
+
 				if (sphere && sr >= (double)RES_SCALE (2))
 				{
 					RECT sfr;
@@ -1116,7 +1629,8 @@ drawWorldBodies (void)
 						drawn_r = sr;
 					/* Real-time directional sun terminator shadow + lunar eclipse shadow */
 					if (drawn_r >= (double)RES_SCALE (3))
-						drawDirectionalShadowAndEclipse (b, bx, by, drawn_r, scale);
+						drawDirectionalShadowAndEclipse (b, bx, by, drawn_r, scale,
+								sun_ux, sun_uy, 0.0, FALSE, 1.0, 0.0);
 					/* Draw planetary rings / shield overlay at the exact same scale ratio as sphere */
 					if (overlay && sfr.extent.width > 0)
 					{
@@ -1136,69 +1650,63 @@ drawWorldBodies (void)
 					SetContextForeGroundColor (b->fill_color);
 					drawClippedDisc ((double)bx, (double)by, drawn_r, 0, 0, w, h);
 					if (drawn_r >= (double)RES_SCALE (3))
-						drawDirectionalShadowAndEclipse (b, bx, by, drawn_r, scale);
+						drawDirectionalShadowAndEclipse (b, bx, by, drawn_r, scale,
+								sun_ux, sun_uy, 0.0, FALSE, 1.0, 0.0);
 				}
 
-				/* Crisp native Slave Shield glow rings scaling smoothly with camera zoom */
+				/* Smooth antialiased Slave Shield glow ring scaling cleanly with camera zoom */
 				if (b->is_shielded)
-				{
-					double sh_r = drawn_r * 1.07;
-					SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x28, 0x58, 0xFF));
-					drawClippedCircle ((double)bx, (double)by, sh_r, 0, 0, w, h, FALSE,
-							(BYTE)RES_SCALE (2));
-					SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x60, 0x90, 0x80));
-					drawClippedCircle ((double)bx, (double)by, sh_r * 1.05, 0, 0, w, h, TRUE, thin);
-				}
+					drawSlaveShieldRing ((double)bx, (double)by, drawn_r * 1.07, 0, 0, w, h);
 			}
+		}
 
-			/* Target / hover / 3-flash orbit-assist highlight brackets */
-			if (is_selected || is_hovered || is_assist)
+		/* Target / hover / 3-flash orbit-assist highlight brackets (Star, Planets, Moons) */
+		if (is_selected || is_hovered || is_assist)
+		{
+			int br = (int)floor (sr + RES_SCALE (5));
+			int arm = RES_SCALE (5);
+			BYTE b_thick = thin;
+			if (is_assist)
 			{
-				int br = (int)floor (sr + RES_SCALE (5));
-				int arm = RES_SCALE (5);
-				BYTE b_thick = thin;
-				if (is_assist)
-				{
-					br = (int)floor (sr + RES_SCALE (assist_flash_on ? 7 : 5));
-					arm = RES_SCALE (assist_flash_on ? 7 : 5);
-					b_thick = (assist_flash_on && IS_HD) ? 2 : thin;
-					if (OrbitalSys.flagship.assist_active)
-						SetContextForeGroundColor (BUILD_COLOR_RGBA (0x50, 0xFF, 0xD8, 0xFF));
-					else if (assist_flash_on)
-						SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xE8, 0x48, 0xFF));
-					else
-						SetContextForeGroundColor (BUILD_COLOR_RGBA (0x80, 0x6A, 0x24, 0xFF));
-				}
+				br = (int)floor (sr + RES_SCALE (assist_flash_on ? 7 : 5));
+				arm = RES_SCALE (assist_flash_on ? 7 : 5);
+				b_thick = (assist_flash_on && IS_HD) ? 2 : thin;
+				if (OrbitalSys.flagship.assist_active)
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x50, 0xFF, 0xD8, 0xFF));
+				else if (assist_flash_on)
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xE8, 0x48, 0xFF));
 				else
-				{
-					SetContextForeGroundColor (is_selected
-							? BRIGHT_GREEN_COLOR
-							: BUILD_COLOR_RGBA (0x80, 0xF0, 0xFF, 0xFF));
-				}
-				drawViewportLine (bx - br, by - br, bx - br + arm, by - br, b_thick);
-				drawViewportLine (bx - br, by - br, bx - br, by - br + arm, b_thick);
-				drawViewportLine (bx + br, by - br, bx + br - arm, by - br, b_thick);
-				drawViewportLine (bx + br, by - br, bx + br, by - br + arm, b_thick);
-				drawViewportLine (bx - br, by + br, bx - br + arm, by + br, b_thick);
-				drawViewportLine (bx - br, by + br, bx - br, by + br - arm, b_thick);
-				drawViewportLine (bx + br, by + br, bx + br - arm, by + br, b_thick);
-				drawViewportLine (bx + br, by + br, bx + br, by + br - arm, b_thick);
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x80, 0x6A, 0x24, 0xFF));
 			}
-
-			if (b->kind != ORBITAL_BODY_MOON
-					|| OrbitalView.cam_zoom >= 0.065
-					|| is_selected || is_hovered || is_locked || is_assist)
+			else
 			{
-				int label_off = (int)sr;
-				if (label_off < RES_SCALE (4))
-					label_off = RES_SCALE (4);
-				drawSmallText (bx, by + label_off + RES_SCALE (8), b->label,
-						(is_assist && assist_flash_on)
-							? BUILD_COLOR_RGBA (0xFF, 0xE8, 0x48, 0xFF)
-							: (is_selected ? BRIGHT_GREEN_COLOR
-							: (is_hovered ? WHITE_COLOR : BUILD_COLOR_RGBA (0x90, 0xA8, 0xC0, 0xFF))),
-						ALIGN_CENTER);
+				SetContextForeGroundColor (is_selected
+						? BRIGHT_GREEN_COLOR
+						: BUILD_COLOR_RGBA (0x80, 0xF0, 0xFF, 0xFF));
 			}
+			drawViewportLine (bx - br, by - br, bx - br + arm, by - br, b_thick);
+			drawViewportLine (bx - br, by - br, bx - br, by - br + arm, b_thick);
+			drawViewportLine (bx + br, by - br, bx + br - arm, by - br, b_thick);
+			drawViewportLine (bx + br, by - br, bx + br, by - br + arm, b_thick);
+			drawViewportLine (bx - br, by + br, bx - br + arm, by + br, b_thick);
+			drawViewportLine (bx - br, by + br, bx - br, by + br - arm, b_thick);
+			drawViewportLine (bx + br, by + br, bx + br - arm, by + br, b_thick);
+			drawViewportLine (bx + br, by + br, bx + br, by + br - arm, b_thick);
+		}
+
+		if (b->kind == ORBITAL_BODY_PLANET
+				|| (b->kind == ORBITAL_BODY_MOON && OrbitalView.cam_zoom >= 0.065)
+				|| is_selected || is_hovered || is_locked || is_assist)
+		{
+			int label_off = (int)sr;
+			if (label_off < RES_SCALE (4))
+				label_off = RES_SCALE (4);
+			drawSmallText (bx, by + label_off + RES_SCALE (8), b->label,
+					(is_assist && assist_flash_on)
+						? BUILD_COLOR_RGBA (0xFF, 0xE8, 0x48, 0xFF)
+						: (is_selected ? BRIGHT_GREEN_COLOR
+						: (is_hovered ? WHITE_COLOR : BUILD_COLOR_RGBA (0x90, 0xA8, 0xC0, 0xFF))),
+					ALIGN_CENTER);
 		}
 	}
 }
@@ -1217,6 +1725,39 @@ rotateLocalPt (double cx, double cy, double ang, double lx, double ly,
 	*oy = cy + lx * s + ly * c;
 }
 
+static double
+flagshipHalfLenPx (void)
+{
+	/* Normal adaptive range: sleek 3.75..5.5 SD px half-length so huge planets
+	 * tower right underneath; scales smoothly UP to 76 SD px when zoomed all the
+	 * way in on the ship, and down to ~2.3 SD px at full solar-system view! */
+	double cz = (OrbitalView.cam_zoom > 0.0005) ? OrbitalView.cam_zoom : fullSystemZoomSD ();
+	double half_sd;
+	if (cz > ORBITAL_ZOOM_MAX_SD)
+	{
+		half_sd = 5.5 * pow (cz / ORBITAL_ZOOM_MAX_SD, 0.88);
+		if (half_sd > 76.0)
+			half_sd = 76.0;
+	}
+	else if (cz < ORBITAL_ZOOM_MIN_SD)
+	{
+		double z_full = fullSystemZoomSD ();
+		double t = log (cz / z_full) / log (ORBITAL_ZOOM_MIN_SD / z_full);
+		if (t < 0.0) t = 0.0;
+		if (t > 1.0) t = 1.0;
+		half_sd = 2.3 + 1.45 * t;
+	}
+	else
+	{
+		double lz = log (cz / ORBITAL_ZOOM_MIN_SD)
+				/ log (ORBITAL_ZOOM_MAX_SD / ORBITAL_ZOOM_MIN_SD);
+		if (lz < 0.0) lz = 0.0;
+		if (lz > 1.0) lz = 1.0;
+		half_sd = 3.75 + 1.75 * lz;
+	}
+	return (double)RES_SCALE (1) * half_sd;
+}
+
 static void
 drawTrajectoryAndGuideline (void)
 {
@@ -1227,9 +1768,9 @@ drawTrajectoryAndGuideline (void)
 
 	OrbitalView_WorldToScreen (fs->x, fs->y, &sx, &sy);
 
-	/* 1. Gravity-projected trajectory spline (hidden when calmly settled in orbit) */
+	/* 1. Gravity-projected trajectory spline (hidden when locked in stable orbit) */
 	if (OrbitalSys.num_predict > 1
-			&& !(fs->mode == ORBITAL_MODE_ORBIT_LOCK && fs->orbit_settled))
+			&& fs->mode != ORBITAL_MODE_ORBIT_LOCK)
 	{
 		int px = sx, py = sy;
 		for (i = 0; i < OrbitalSys.num_predict; ++i)
@@ -1326,12 +1867,15 @@ drawTrajectoryAndGuideline (void)
 			}
 		}
 
-		/* Predicted orbital insertion intercept marker at target's future position */
-		if (pl->target_body >= 1 && pl->target_body < OrbitalSys.num_bodies)
+		/* Predicted orbital insertion / Lagrange intercept marker at target's future position */
+		if ((pl->target_body >= 0 && pl->target_body < OrbitalSys.num_bodies)
+				|| ORBITAL_TARGET_IS_LAGRANGE (pl->target_body))
 		{
-			const ORBITAL_BODY *tb = &OrbitalSys.bodies[pl->target_body];
 			int ix, iy;
-			double ir = tb->orbit_radius * OrbitalView_PixelsPerOU ();
+			double target_r = ORBITAL_TARGET_IS_LAGRANGE (pl->target_body)
+					? ORBITAL_LAGRANGE_SNAP_RADIUS
+					: OrbitalSys.bodies[pl->target_body].orbit_radius;
+			double ir = target_r * OrbitalView_PixelsPerOU ();
 			OrbitalView_WorldToScreen (pl->intercept_x, pl->intercept_y, &ix, &iy);
 			if (ix >= -120 && ix <= SIS_SCREEN_WIDTH + 120
 					&& iy >= -120 && iy <= SIS_SCREEN_HEIGHT + 120)
@@ -1345,37 +1889,103 @@ drawTrajectoryAndGuideline (void)
 		}
 	}
 
-	/* 2. Target Heading Guideline (dashed aiming ray at continuous 360° target_heading) */
-	if (!(fs->mode == ORBITAL_MODE_ORBIT_LOCK && fs->orbit_settled))
+	/* 2. Heading / Facing Indicator:
+	 *    - In settled Orbit Lock: a compact, crisp nose-direction tick along fs->heading
+	 *    - In flight: full dashed fly-by-wire target_heading guideline + tip reticle */
 	{
-		double ray_len = (double)RES_SCALE (26);
-		double tx = cos (fs->target_heading);
-		double ty = sin (fs->target_heading);
-		int seg;
-
-		if (fs->mode == ORBITAL_MODE_RETRO_BRAKE)
-			SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xB8, 0x38, 0xFF));
-		else if (fs->mode == ORBITAL_MODE_AUTOPILOT)
-			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x50, 0xFF, 0x90, 0xFF));
-		else
-			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x90, 0xE8, 0xFF, 0xFF));
-
-		for (seg = 0; seg < 4; ++seg)
+		double nose_r = flagshipHalfLenPx () + (double)RES_SCALE (2);
+		if (fs->mode == ORBITAL_MODE_ORBIT_LOCK && fs->orbit_settled)
 		{
-			double r0 = (double)RES_SCALE (7) + (double)seg * (ray_len * 0.24);
-			double r1 = r0 + ray_len * 0.14;
+			double hx = cos (fs->heading);
+			double hy = sin (fs->heading);
+			double r0 = nose_r;
+			double r1 = nose_r + (double)RES_SCALE (11);
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x80, 0xE8, 0xFF, 0xFF));
 			drawViewportLine (
-					(double)sx + tx * r0, (double)sy + ty * r0,
-					(double)sx + tx * r1, (double)sy + ty * r1,
+					(double)sx + hx * r0, (double)sy + hy * r0,
+					(double)sx + hx * r1, (double)sy + hy * r1,
 					thin);
 		}
-
+		else
 		{
-			double tip_x = (double)sx + tx * (ray_len + (double)RES_SCALE (5));
-			double tip_y = (double)sy + ty * (ray_len + (double)RES_SCALE (5));
-			double d = (double)RES_SCALE (2);
-			drawViewportLine (tip_x - d, tip_y, tip_x + d, tip_y, thin);
-			drawViewportLine (tip_x, tip_y - d, tip_x, tip_y + d, thin);
+			double ray_len = (double)RES_SCALE (26);
+			double tx = cos (fs->target_heading);
+			double ty = sin (fs->target_heading);
+			int seg;
+
+			if (fs->mode == ORBITAL_MODE_RETRO_BRAKE)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xB8, 0x38, 0xFF));
+			else if (fs->mode == ORBITAL_MODE_AUTOPILOT)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x50, 0xFF, 0x90, 0xFF));
+			else
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x90, 0xE8, 0xFF, 0xFF));
+
+			for (seg = 0; seg < 4; ++seg)
+			{
+				double r0 = nose_r + (double)seg * (ray_len * 0.24);
+				double r1 = r0 + ray_len * 0.14;
+				drawViewportLine (
+						(double)sx + tx * r0, (double)sy + ty * r0,
+						(double)sx + tx * r1, (double)sy + ty * r1,
+						thin);
+			}
+
+			{
+				double tip_x = (double)sx + tx * (nose_r + ray_len + (double)RES_SCALE (2));
+				double tip_y = (double)sy + ty * (nose_r + ray_len + (double)RES_SCALE (2));
+				double d = (double)RES_SCALE (2);
+				drawViewportLine (tip_x - d, tip_y, tip_x + d, tip_y, thin);
+				drawViewportLine (tip_x, tip_y - d, tip_x, tip_y + d, thin);
+			}
+		}
+	}
+
+	/* 2b. Bore-Sight Targeting Laser (along ship's actual facing heading, NOT velocity) */
+	if (OrbitalSys.boresight_mode && fs->mode != ORBITAL_MODE_AUTOPILOT)
+	{
+		int bs_hit = Orbital_FindBodyAlongHeading (0.095);
+		double hx = cos (fs->heading);
+		double hy = sin (fs->heading);
+		double nose_r = flagshipHalfLenPx () + (double)RES_SCALE (2);
+		double start_x = (double)sx + hx * nose_r;
+		double start_y = (double)sy + hy * nose_r;
+		double end_x, end_y;
+		double accum = 0.0;
+		int dots = 0;
+
+		if ((bs_hit >= 0 && bs_hit < OrbitalSys.num_bodies)
+				|| ORBITAL_TARGET_IS_LAGRANGE (bs_hit))
+		{
+			int tx, ty;
+			if (ORBITAL_TARGET_IS_LAGRANGE (bs_hit))
+			{
+				const ORBITAL_LAGRANGE_PT *lp =
+						&OrbitalSys.lagrange[ORBITAL_TARGET_LAGRANGE_IDX (bs_hit)];
+				OrbitalView_WorldToScreen (lp->x, lp->y, &tx, &ty);
+			}
+			else
+			{
+				OrbitalView_WorldToScreen (OrbitalSys.bodies[bs_hit].x,
+						OrbitalSys.bodies[bs_hit].y, &tx, &ty);
+			}
+			end_x = (double)tx;
+			end_y = (double)ty;
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x48, 0xFF, 0x98, 0xFF));
+			drawClippedDashedSegment (start_x, start_y, end_x, end_y,
+					0, 0, SIS_SCREEN_WIDTH - 1, SIS_SCREEN_HEIGHT - 1,
+					thin, (double)RES_SCALE (6), (double)RES_SCALE (3),
+					&accum, &dots, 220);
+		}
+		else
+		{
+			double span = hypot ((double)SIS_SCREEN_WIDTH, (double)SIS_SCREEN_HEIGHT);
+			end_x = start_x + hx * span;
+			end_y = start_y + hy * span;
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x38, 0xB8, 0xE8, 0xFF));
+			drawClippedDashedSegment (start_x, start_y, end_x, end_y,
+					0, 0, SIS_SCREEN_WIDTH - 1, SIS_SCREEN_HEIGHT - 1,
+					thin, (double)RES_SCALE (8), (double)RES_SCALE (3),
+					&accum, &dots, 180);
 		}
 	}
 
@@ -1424,48 +2034,52 @@ uqmFvFillPoly (void *ctx, const FV_Pt *pts, int count, FV_Color col)
 
 	SetContextForeGroundColor (BUILD_COLOR_RGBA (col.r, col.g, col.b, col.a));
 
-	for (y = yi0; y <= yi1; ++y)
 	{
-		double sy = (double)y + 0.5;
-		int n = 0;
-		for (i = 0; i < count; ++i)
+		int step_y = (yi1 - yi0 > 32) ? 2 : 1;
+		for (y = yi0; y <= yi1; y += step_y)
 		{
-			int j = (i + 1) % count;
-			double y0 = pts[i].y, y1 = pts[j].y;
-			double x0 = pts[i].x, x1 = pts[j].x;
-			if ((y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy))
+			double sy = (double)y + 0.5 * (double)step_y;
+			int bh = (y + step_y - 1 <= yi1) ? step_y : (yi1 - y + 1);
+			int n = 0;
+			for (i = 0; i < count; ++i)
 			{
-				if (n < 64)
-					xs[n++] = x0 + (sy - y0) * (x1 - x0) / (y1 - y0);
+				int j = (i + 1) % count;
+				double y0 = pts[i].y, y1 = pts[j].y;
+				double x0 = pts[i].x, x1 = pts[j].x;
+				if ((y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy))
+				{
+					if (n < 64)
+						xs[n++] = x0 + (sy - y0) * (x1 - x0) / (y1 - y0);
+				}
 			}
-		}
-		for (i = 1; i < n; ++i)
-		{
-			double v = xs[i];
-			int k = i - 1;
-			while (k >= 0 && xs[k] > v)
+			for (i = 1; i < n; ++i)
 			{
-				xs[k + 1] = xs[k];
-				--k;
+				double v = xs[i];
+				int k = i - 1;
+				while (k >= 0 && xs[k] > v)
+				{
+					xs[k + 1] = xs[k];
+					--k;
+				}
+				xs[k + 1] = v;
 			}
-			xs[k + 1] = v;
-		}
-		for (i = 0; i + 1 < n; i += 2)
-		{
-			int x0 = (int)floor (xs[i] + 0.5);
-			int x1 = (int)floor (xs[i + 1] - 0.5);
-			if (x1 < 0 || x0 >= w)
-				continue;
-			if (x0 < 0) x0 = 0;
-			if (x1 >= w) x1 = w - 1;
-			if (x1 >= x0)
+			for (i = 0; i + 1 < n; i += 2)
 			{
-				RECT r;
-				r.corner.x = (COORD)x0;
-				r.corner.y = (COORD)y;
-				r.extent.width = (COORD)(x1 - x0 + 1);
-				r.extent.height = 1;
-				DrawFilledRectangle (&r);
+				int x0 = (int)floor (xs[i] + 0.5);
+				int x1 = (int)floor (xs[i + 1] - 0.5);
+				if (x1 < 0 || x0 >= w)
+					continue;
+				if (x0 < 0) x0 = 0;
+				if (x1 >= w) x1 = w - 1;
+				if (x1 >= x0)
+				{
+					RECT r;
+					r.corner.x = (COORD)x0;
+					r.corner.y = (COORD)y;
+					r.extent.width = (COORD)(x1 - x0 + 1);
+					r.extent.height = (COORD)bh;
+					DrawFilledRectangle (&r);
+				}
 			}
 		}
 	}
@@ -1520,6 +2134,122 @@ mapSisModuleToFv (BYTE m)
 	}
 }
 
+static double
+solarScoopDeployFrac (const ORBITAL_SHIP *fs)
+{
+	switch (fs->scoop_deploy_state)
+	{
+		case ORBITAL_SCOOP_DEPLOYING:
+			return clampd (fs->scoop_deploy_timer / ORBITAL_SCOOP_DEPLOY_SEC, 0.0, 1.0);
+		case ORBITAL_SCOOP_DEPLOYED:
+			return 1.0;
+		case ORBITAL_SCOOP_UNDEPLOYING:
+			return clampd (1.0 - fs->scoop_deploy_timer / ORBITAL_SCOOP_UNDEPLOY_SEC, 0.0, 1.0);
+		case ORBITAL_SCOOP_STOWED:
+		default:
+			return 0.0;
+	}
+}
+
+/* Draw sleek angled golden-cyan Precursor solar collector vanes extending from
+ * the Flagship hull + shimmering solar-plasma intake streaks when DEPLOYED. */
+static void
+drawSolarScoopVanes (double sx, double sy, double half_len)
+{
+	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+	double f = solarScoopDeployFrac (fs);
+	double hl = half_len;
+	BYTE thin = 1;
+	int s;
+
+	if (fs->scoop_deploy_state == ORBITAL_SCOOP_STOWED || f <= 0.01)
+		return;
+
+	for (s = -1; s <= 1; s += 2)
+	{
+		double side = (double)s;
+		FV_Pt quad[4];
+		FV_Color sail_col;
+		double rib_x0, rib_y0, rib_x1, rib_y1;
+
+		rotateLocalPt (sx, sy, fs->heading,
+				0.18 * hl, side * 0.30 * hl, &quad[0].x, &quad[0].y);
+		rotateLocalPt (sx, sy, fs->heading,
+				(0.18 + 0.50 * f) * hl, side * (0.30 + 1.15 * f) * hl, &quad[1].x, &quad[1].y);
+		rotateLocalPt (sx, sy, fs->heading,
+				(-0.34 + 0.14 * f) * hl, side * (0.34 + 0.92 * f) * hl, &quad[2].x, &quad[2].y);
+		rotateLocalPt (sx, sy, fs->heading,
+				-0.34 * hl, side * 0.34 * hl, &quad[3].x, &quad[3].y);
+
+		if (fs->scoop_deploy_state == ORBITAL_SCOOP_DEPLOYED)
+		{
+			sail_col.r = 0xFF;
+			sail_col.g = 0xC8;
+			sail_col.b = 0x48;
+			sail_col.a = 148;
+		}
+		else
+		{
+			sail_col.r = 0x38;
+			sail_col.g = 0xC8;
+			sail_col.b = 0xE8;
+			sail_col.a = (uint8_t)(72 + (int)(70.0 * f));
+		}
+		uqmFvFillPoly (NULL, quad, 4, sail_col);
+
+		/* Crisp golden Precursor collector frame */
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xDC, 0x60, 0xFF));
+		drawViewportLine (quad[0].x, quad[0].y, quad[1].x, quad[1].y, thin);
+		drawViewportLine (quad[1].x, quad[1].y, quad[2].x, quad[2].y, thin);
+		drawViewportLine (quad[2].x, quad[2].y, quad[3].x, quad[3].y, thin);
+
+		/* Cyan magnetic emitter spine down center of collector wing */
+		rotateLocalPt (sx, sy, fs->heading,
+				-0.08 * hl, side * 0.32 * hl, &rib_x0, &rib_y0);
+		rotateLocalPt (sx, sy, fs->heading,
+				(-0.08 + 0.32 * f) * hl, side * (0.32 + 1.04 * f) * hl, &rib_x1, &rib_y1);
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x58, 0xF0, 0xFF, 0xFF));
+		drawViewportLine (rib_x0, rib_y0, rib_x1, rib_y1, thin);
+	}
+}
+
+static void
+drawSolarScoopPlasmaStream (double sx, double sy, double half_len)
+{
+	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+	double dx, dy, d_sun, ux, uy, px, py;
+	int k;
+
+	if (fs->scoop_deploy_state != ORBITAL_SCOOP_DEPLOYED)
+		return;
+
+	dx = OrbitalSys.bodies[0].x - fs->x;
+	dy = OrbitalSys.bodies[0].y - fs->y;
+	d_sun = hypot (dx, dy);
+	ux = (d_sun > 1.0) ? (dx / d_sun) : 1.0;
+	uy = (d_sun > 1.0) ? (dy / d_sun) : 0.0;
+	px = -uy;
+	py = ux;
+
+	for (k = 0; k < 5; ++k)
+	{
+		double ph = fmod ((double)OrbitalView.frame_tick * 0.11 + (double)k * 0.21, 1.0);
+		double d0 = half_len * (3.6 - 2.6 * ph);
+		double d1 = d0 - half_len * 0.85;
+		double lat = ((double)k - 2.0) * half_len * 0.44 * (0.45 + 0.55 * (1.0 - ph));
+		double ax = sx + ux * d0 + px * lat;
+		double ay = sy + uy * d0 + py * lat;
+		double bx = sx + ux * d1 + px * (lat * 0.62);
+		double by = sy + uy * d1 + py * (lat * 0.62);
+		BYTE alpha = (BYTE)(140 + (int)(105.0 * sin (ph * M_PI)));
+		if (k & 1)
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x68, 0xF2, 0xFF, alpha));
+		else
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xE0, 0x58, alpha));
+		drawViewportLine (ax, ay, bx, by, 1);
+	}
+}
+
 /* Draws the authentic CAD-accurate vector Precursor Flagship (Vindicator)
  * defined in flagship_vector.h, reflecting installed DriveSlots, JetSlots,
  * all 16 ModuleSlots along the central spine, 3DO/PC reactor color, and live plumes. */
@@ -1536,15 +2266,7 @@ drawVectorFlagship (void)
 	memset (&p, 0, sizeof (p));
 	p.cx = (double)sx;
 	p.cy = (double)sy;
-	{
-		/* Sleek Precursor Flagship (30px zoomed way out -> 44px up close in orbit in 4x HD)
-		 * so huge 320-480px planets tower 8x-11x larger right underneath the ship! */
-		double lz = log (OrbitalView.cam_zoom / ORBITAL_ZOOM_MIN_SD)
-				/ log (ORBITAL_ZOOM_MAX_SD / ORBITAL_ZOOM_MIN_SD);
-		if (lz < 0.0) lz = 0.0;
-		if (lz > 1.0) lz = 1.0;
-		p.half_len = (double)RES_SCALE (1) * (3.75 + 1.75 * lz);
-	}
+	p.half_len = flagshipHalfLenPx ();
 	p.angle = fs->heading;
 	p.is_red_3do = is3DO (optFlagshipColor) ? 1 : 0;
 	p.throttle = fs->throttle;
@@ -1562,7 +2284,9 @@ drawVectorFlagship (void)
 	for (slot = 0; slot < NUM_MODULE_SLOTS && slot < 16; ++slot)
 		p.modules[slot] = mapSisModuleToFv (GLOBAL_SIS (ModuleSlots[slot]));
 
+	drawSolarScoopVanes (p.cx, p.cy, p.half_len);
 	FlagshipVector_Draw (&ops, &p);
+	drawSolarScoopPlasmaStream (p.cx, p.cy, p.half_len);
 }
 
 static void
@@ -1656,7 +2380,15 @@ updateMinimapAutoZoom (void)
 	double target_cy = 0.0;
 	double target_r = ORBITAL_SYSTEM_RADIUS * 1.06;
 
-	if (!OrbitalView.full_map_open && OrbitalSys.nearest_body >= 1)
+	if (!OrbitalView.full_map_open
+			&& OrbitalSys.flagship.mode == ORBITAL_MODE_ORBIT_LOCK
+			&& OrbitalSys.flagship.orbit_lock_body == 0)
+	{
+		target_cx = OrbitalSys.bodies[0].x;
+		target_cy = OrbitalSys.bodies[0].y;
+		target_r = 2400.0;
+	}
+	else if (!OrbitalView.full_map_open && OrbitalSys.nearest_body >= 1)
 	{
 		const ORBITAL_BODY *nb = &OrbitalSys.bodies[OrbitalSys.nearest_body];
 		const ORBITAL_BODY *parent = (nb->kind == ORBITAL_BODY_MOON && nb->parent_index >= 1)
@@ -1664,7 +2396,7 @@ updateMinimapAutoZoom (void)
 				: nb;
 		BOOLEAN heading_away = FALSE;
 
-		/* If autopilot was engaged toward a different planet (or the rim),
+		/* If autopilot was engaged toward a different planet (or the Star/rim),
 		 * immediately unzoom the PiP minimap to show the full solar system transfer! */
 		if (OrbitalSys.flagship.mode == ORBITAL_MODE_AUTOPILOT)
 		{
@@ -1673,13 +2405,20 @@ updateMinimapAutoZoom (void)
 			{
 				heading_away = TRUE;
 			}
-			else if (tgt >= 1 && tgt < OrbitalSys.num_bodies)
+			else if (tgt >= 0 && tgt < OrbitalSys.num_bodies)
 			{
 				const ORBITAL_BODY *tb = &OrbitalSys.bodies[tgt];
 				const ORBITAL_BODY *t_parent = (tb->kind == ORBITAL_BODY_MOON && tb->parent_index >= 1)
 						? &OrbitalSys.bodies[tb->parent_index]
 						: tb;
 				if (t_parent->index != parent->index)
+					heading_away = TRUE;
+			}
+			else if (ORBITAL_TARGET_IS_LAGRANGE (tgt))
+			{
+				const ORBITAL_LAGRANGE_PT *lp =
+						&OrbitalSys.lagrange[ORBITAL_TARGET_LAGRANGE_IDX (tgt)];
+				if (hypot (lp->x - parent->x, lp->y - parent->y) > 1900.0)
 					heading_away = TRUE;
 			}
 		}
@@ -1801,16 +2540,61 @@ drawMinimap (void)
 				x0, y0, x1, y1, FALSE, thin);
 	}
 
-	/* Lagrange L1 Jump pockets */
-	SetContextForeGroundColor (BUILD_COLOR_RGBA (0x28, 0xB0, 0xD8, 0xFF));
+	/* Lagrange L1 / L2 / L4 / L5 Jump pockets */
 	for (i = 0; i < OrbitalSys.num_lagrange; ++i)
 	{
+		const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[i];
+		BOOLEAN is_trojan = (BOOLEAN)(lp->kind == 4 || lp->kind == 5);
+		BOOLEAN is_llocked = (OrbitalSys.flagship.mode == ORBITAL_MODE_LAGRANGE_LOCK
+				&& OrbitalSys.flagship.lagrange_lock_idx == i);
+		BOOLEAN is_selected = (OrbitalSys.selected_target == ORBITAL_TARGET_MAKE_LAGRANGE (i));
 		int lx, ly;
-		mapWorldToMinimap (&r, OrbitalSys.lagrange[i].x, OrbitalSys.lagrange[i].y, &lx, &ly);
+
+		/* Compact PiP minimap shows ONLY L1/L2 + any currently locked or selected point */
+		if (!OrbitalView.full_map_open && is_trojan && !is_llocked && !is_selected)
+			continue;
+
+		mapWorldToMinimap (&r, lp->x, lp->y, &lx, &ly);
 		if (lx >= x0 && lx <= x1 && ly >= y0 && ly <= y1)
 		{
-			RECT dot = { { (COORD)lx, (COORD)ly }, { (COORD)RES_SCALE (1), (COORD)RES_SCALE (1) } };
+			int sz = (is_llocked || is_selected) ? RES_SCALE (2) : RES_SCALE (1);
+			int dx = (is_llocked || is_selected) ? (lx - (sz >> 1)) : lx;
+			int dy = (is_llocked || is_selected) ? (ly - (sz >> 1)) : ly;
+			RECT dot;
+
+			if (dx < x0) dx = x0;
+			if (dy < y0) dy = y0;
+			if (dx + sz - 1 > x1) dx = x1 - sz + 1;
+			if (dy + sz - 1 > y1) dy = y1 - sz + 1;
+
+			if (is_selected)
+				SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+			else if (is_llocked)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x60, 0xFF, 0xE0, 0xFF));
+			else if (is_trojan)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x1E, 0x74, 0x86, 0xFF));
+			else
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x28, 0xB8, 0xE0, 0xFF));
+
+			dot.corner.x = (COORD)dx;
+			dot.corner.y = (COORD)dy;
+			dot.extent.width = (COORD)sz;
+			dot.extent.height = (COORD)sz;
 			DrawFilledRectangle (&dot);
+
+			if (is_selected)
+			{
+				SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+				drawClippedCircle ((double)lx, (double)ly, (double)RES_SCALE (3),
+						x0, y0, x1, y1, FALSE, thin);
+				if (OrbitalView.full_map_open && ly + RES_SCALE (9) <= y1 - RES_SCALE (2))
+				{
+					char llabel[48];
+					formatLagrangeLabel (i, llabel, sizeof (llabel));
+					drawSmallText (lx, ly + RES_SCALE (9), llabel,
+							BRIGHT_GREEN_COLOR, ALIGN_CENTER);
+				}
+			}
 		}
 	}
 
@@ -1895,13 +2679,10 @@ drawMinimap (void)
 		mapWorldToMinimap (&r, OrbitalSys.flagship.x, OrbitalSys.flagship.y, &fx, &fy);
 
 		if (OrbitalSys.flagship.mode == ORBITAL_MODE_ORBIT_LOCK
-				&& OrbitalSys.flagship.orbit_settled
-				&& OrbitalSys.flagship.orbit_lock_body >= 1
-				&& OrbitalSys.flagship.orbit_lock_body < OrbitalSys.num_bodies
-				&& hypot (OrbitalSys.bodies[OrbitalSys.flagship.orbit_lock_body].vx,
-						OrbitalSys.bodies[OrbitalSys.flagship.orbit_lock_body].vy) < 0.5)
+				&& OrbitalSys.flagship.orbit_lock_body >= 0
+				&& OrbitalSys.flagship.orbit_lock_body < OrbitalSys.num_bodies)
 		{
-			/* Stationary locked orbit: draw exact bright-green circle aligned with the body */
+			/* Locked in orbit: show only the exact bright-green stable orbit ring */
 			const ORBITAL_BODY *lb = &OrbitalSys.bodies[OrbitalSys.flagship.orbit_lock_body];
 			int lbx, lby;
 			mapWorldToMinimap (&r, lb->x, lb->y, &lbx, &lby);
@@ -1912,10 +2693,7 @@ drawMinimap (void)
 		else if (OrbitalSys.num_predict > 1)
 		{
 			int px = fx, py = fy;
-			SetContextForeGroundColor (
-					OrbitalSys.flagship.mode == ORBITAL_MODE_ORBIT_LOCK
-					? BUILD_COLOR_RGBA (0x40, 0xFF, 0x78, 0xFF)
-					: BUILD_COLOR_RGBA (0x38, 0xA8, 0xC8, 0xFF));
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x38, 0xA8, 0xC8, 0xFF));
 			for (i = 0; i < OrbitalSys.num_predict; ++i)
 			{
 				int nx, ny;
@@ -1978,7 +2756,8 @@ drawMinimap (void)
 					drawClippedDisc ((double)smx, (double)smy, (double)RES_SCALE (2), x0, y0, x1, y1);
 				}
 			}
-			if (pl->target_body >= 1 && pl->target_body < OrbitalSys.num_bodies)
+			if ((pl->target_body >= 0 && pl->target_body < OrbitalSys.num_bodies)
+					|| ORBITAL_TARGET_IS_LAGRANGE (pl->target_body))
 			{
 				int imx, imy;
 				mapWorldToMinimap (&r, pl->intercept_x, pl->intercept_y, &imx, &imy);
@@ -1990,6 +2769,12 @@ drawMinimap (void)
 
 		if (fx >= x0 && fx <= x1 && fy >= y0 && fy <= y1)
 		{
+			double flen = (double)RES_SCALE (6);
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x70, 0xE8, 0xFF, 0xFF));
+			drawClippedLine ((double)fx, (double)fy,
+					(double)fx + cos (OrbitalSys.flagship.heading) * flen,
+					(double)fy + sin (OrbitalSys.flagship.heading) * flen,
+					x0, y0, x1, y1, thin);
 			SetContextForeGroundColor (WHITE_COLOR);
 			drawClippedDisc ((double)fx, (double)fy, (double)RES_SCALE (2), x0, y0, x1, y1);
 		}
@@ -2010,9 +2795,10 @@ drawHud (void)
 {
 	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
 	char buf[96];
+	char mode_buf[32];
 	int x = RES_SCALE (4);
-	int y = RES_SCALE (8);
-	int line_h = RES_SCALE (7);
+	int y = RES_SCALE (9);
+	int line_h = RES_SCALE (9);
 	double speed = hypot (fs->vx, fs->vy);
 	const char *mode_str;
 	Color mode_col;
@@ -2020,11 +2806,53 @@ drawHud (void)
 	switch (fs->mode)
 	{
 		case ORBITAL_MODE_ORBIT_LOCK:
-			mode_str = fs->orbit_settled ? "STABLE ORBIT" : "ORBIT INSERTION";
-			mode_col = BRIGHT_GREEN_COLOR;
+			if (fs->orbit_lock_body == 0)
+			{
+				switch (fs->scoop_deploy_state)
+				{
+					case ORBITAL_SCOOP_DEPLOYING:
+						mode_str = "SCOOP DEPLOYING";
+						mode_col = BUILD_COLOR_RGBA (0xFF, 0xC8, 0x48, 0xFF);
+						break;
+					case ORBITAL_SCOOP_DEPLOYED:
+						mode_str = "SOLAR SCOOPING";
+						mode_col = BUILD_COLOR_RGBA (0xFF, 0xE8, 0x58, 0xFF);
+						break;
+					case ORBITAL_SCOOP_UNDEPLOYING:
+						mode_str = "SCOOP RETRACTING";
+						mode_col = BUILD_COLOR_RGBA (0xFF, 0xB8, 0x40, 0xFF);
+						break;
+					case ORBITAL_SCOOP_STOWED:
+					default:
+						mode_str = "SOLAR ORBIT";
+						mode_col = BRIGHT_GREEN_COLOR;
+						break;
+				}
+			}
+			else
+			{
+				mode_str = fs->orbit_settled ? "STABLE ORBIT" : "ORBIT INSERTION";
+				mode_col = BRIGHT_GREEN_COLOR;
+			}
 			break;
 		case ORBITAL_MODE_LAGRANGE_LOCK:
-			mode_str = "LAGRANGE LOCK";
+			if (fs->lagrange_lock_idx >= 0
+					&& fs->lagrange_lock_idx < OrbitalSys.num_lagrange)
+			{
+				BYTE lkind = OrbitalSys.lagrange[fs->lagrange_lock_idx].kind;
+				if (lkind == 1 || lkind == 2 || lkind == 4 || lkind == 5)
+				{
+					snprintf (mode_buf, sizeof (mode_buf),
+							"LAGRANGE LOCK (L%u)", (unsigned int)lkind);
+					mode_str = mode_buf;
+				}
+				else
+					mode_str = "LAGRANGE LOCK";
+			}
+			else
+			{
+				mode_str = "LAGRANGE LOCK";
+			}
 			mode_col = BUILD_COLOR_RGBA (0x50, 0xFF, 0xE0, 0xFF);
 			break;
 		case ORBITAL_MODE_AUTOPILOT:
@@ -2045,7 +2873,7 @@ drawHud (void)
 			break;
 		case ORBITAL_MODE_MANUAL:
 		default:
-			if (fs->assist_body >= 1 && fs->assist_body < OrbitalSys.num_bodies)
+			if (fs->assist_body >= 0 && fs->assist_body < OrbitalSys.num_bodies)
 			{
 				mode_str = fs->assist_active ? "ORBIT ASSIST" : "ASSIST LOCKING";
 				mode_col = fs->assist_active
@@ -2063,30 +2891,166 @@ drawHud (void)
 	drawSmallText (x, y, mode_str, mode_col, ALIGN_LEFT);
 	y += line_h;
 
-	snprintf (buf, sizeof (buf), "VEL %.0f%s",
-			speed,
-			OrbitalSys.scoop_active ? " [SCOOP]" : "");
-	drawSmallText (x, y, buf, BUILD_COLOR_RGBA (0xB0, 0xC8, 0xDC, 0xFF), ALIGN_LEFT);
+	if (OrbitalSys.scoop_active)
+	{
+		double scoop_gauge = (OrbitalSys.scoop_rate > 0.0)
+				? (OrbitalSys.scoop_rate / (double)FUEL_TANK_SCALE) : 0.0;
+		Color vel_col = (OrbitalSys.scoop_rate >= 10.0)
+				? BUILD_COLOR_RGBA (0xFF, 0xE0, 0x68, 0xFF)
+				: BUILD_COLOR_RGBA (0xB0, 0xC8, 0xDC, 0xFF);
+		snprintf (buf, sizeof (buf), "VEL %.0f [SCOOP +%.2f/s]",
+				speed, scoop_gauge);
+		drawSmallText (x, y, buf, vel_col, ALIGN_LEFT);
+	}
+	else
+	{
+		snprintf (buf, sizeof (buf), "VEL %.0f", speed);
+		drawSmallText (x, y, buf, BUILD_COLOR_RGBA (0xB0, 0xC8, 0xDC, 0xFF), ALIGN_LEFT);
+	}
 	y += line_h;
 
 	if (OrbitalSys.selected_target == ORBITAL_TARGET_RIM)
 	{
-		drawSmallText (x, y, "TGT: SYSTEM RIM",
+		snprintf (buf, sizeof (buf), "TGT: SYSTEM RIM%s",
+				OrbitalSys.boresight_mode ? " [BEAM]" : "");
+		drawSmallText (x, y, buf,
 				BUILD_COLOR_RGBA (0x80, 0xD0, 0xA0, 0xFF), ALIGN_LEFT);
 	}
-	else if (OrbitalSys.selected_target >= 1
+	else if (OrbitalSys.selected_target >= 0
 			&& OrbitalSys.selected_target < OrbitalSys.num_bodies)
 	{
 		const ORBITAL_BODY *tb = &OrbitalSys.bodies[OrbitalSys.selected_target];
 		double d = hypot (fs->x - tb->x, fs->y - tb->y);
-		snprintf (buf, sizeof (buf), "TGT: %s (%.0f)", tb->label, d);
+		snprintf (buf, sizeof (buf), "TGT: %s (%.0f)%s", tb->label, d,
+				OrbitalSys.boresight_mode ? " [BEAM]" : "");
 		drawSmallText (x, y, buf, BUILD_COLOR_RGBA (0x80, 0xD8, 0x98, 0xFF), ALIGN_LEFT);
+	}
+	else if (ORBITAL_TARGET_IS_LAGRANGE (OrbitalSys.selected_target))
+	{
+		int lidx = ORBITAL_TARGET_LAGRANGE_IDX (OrbitalSys.selected_target);
+		const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[lidx];
+		double d = hypot (fs->x - lp->x, fs->y - lp->y);
+		char llabel[48];
+		formatLagrangeLabel (lidx, llabel, sizeof (llabel));
+		snprintf (buf, sizeof (buf), "TGT: %s (%.0f)%s", llabel, d,
+				OrbitalSys.boresight_mode ? " [BEAM]" : "");
+		drawSmallText (x, y, buf, BUILD_COLOR_RGBA (0x80, 0xD8, 0x98, 0xFF), ALIGN_LEFT);
+	}
+	else if (OrbitalSys.boresight_mode)
+	{
+		drawSmallText (x, y, "TGT: BEAM SCAN [T]",
+				BUILD_COLOR_RGBA (0x48, 0xD8, 0xF8, 0xFF), ALIGN_LEFT);
+	}
+
+	if (!OrbitalView.bridge_view && fabs (OrbitalView.zoom_mod - 1.0) > 0.02)
+	{
+		y += line_h;
+		if (OrbitalView.zoom_mod >= 10.0)
+			snprintf (buf, sizeof (buf), "ZOOM %.0fx [0:AUTO]", OrbitalView.zoom_mod);
+		else if (OrbitalView.zoom_mod >= 1.0)
+			snprintf (buf, sizeof (buf), "ZOOM %.1fx [0:AUTO]", OrbitalView.zoom_mod);
+		else
+			snprintf (buf, sizeof (buf), "ZOOM %.2fx [0:AUTO]", OrbitalView.zoom_mod);
+		drawSmallText (x, y, buf, BUILD_COLOR_RGBA (0x78, 0xC8, 0xF0, 0xFF), ALIGN_LEFT);
 	}
 
 	{
-		int by = SIS_SCREEN_HEIGHT - RES_SCALE (5);
+		int by = SIS_SCREEN_HEIGHT - (OrbitalView.bridge_view ? RES_SCALE (20) : RES_SCALE (5));
+		if (OrbitalView.bridge_view && fs->scoop_deploy_state != ORBITAL_SCOOP_STOWED)
+			by -= RES_SCALE (5);
 
-		if (Orbital_CanEnterOrbit ())
+		if (fs->mode == ORBITAL_MODE_ORBIT_LOCK && fs->orbit_lock_body == 0)
+		{
+			if (fs->scoop_deploy_state == ORBITAL_SCOOP_DEPLOYING)
+			{
+				double rem = ORBITAL_SCOOP_DEPLOY_SEC - fs->scoop_deploy_timer;
+				if (rem < 0.0) rem = 0.0;
+				snprintf (buf, sizeof (buf),
+						"DEPLOYING SOLAR SCOOP %.1fs - ORBIT LOCKED", rem);
+				drawSmallText (SIS_SCREEN_WIDTH >> 1, by, buf,
+						BUILD_COLOR_RGBA (0xFF, 0xC8, 0x48, 0xFF), ALIGN_CENTER);
+			}
+			else if (fs->scoop_deploy_state == ORBITAL_SCOOP_DEPLOYED)
+			{
+				if (GLOBAL_SIS (FuelOnBoard) >= GetFuelTankCapacity ())
+				{
+					drawSmallText (SIS_SCREEN_WIDTH >> 1, by,
+							"TANKS FULL - ENTER: UNDEPLOY SCOOP (15s)",
+							BUILD_COLOR_RGBA (0x60, 0xFF, 0xA0, 0xFF), ALIGN_CENTER);
+				}
+				else
+				{
+					double scoop_gauge = (OrbitalSys.scoop_rate > 0.0)
+							? (OrbitalSys.scoop_rate / (double)FUEL_TANK_SCALE) : 0.0;
+					snprintf (buf, sizeof (buf),
+							"DEDICATED SOLAR SCOOP (+%.2f/s) - ENTER: UNDEPLOY (15s)",
+							scoop_gauge);
+					drawSmallText (SIS_SCREEN_WIDTH >> 1, by, buf,
+							BUILD_COLOR_RGBA (0xFF, 0xE8, 0x58, 0xFF), ALIGN_CENTER);
+				}
+			}
+			else if (fs->scoop_deploy_state == ORBITAL_SCOOP_UNDEPLOYING)
+			{
+				double rem = ORBITAL_SCOOP_UNDEPLOY_SEC - fs->scoop_deploy_timer;
+				if (rem < 0.0) rem = 0.0;
+				if (!optInfiniteFuel
+						&& GLOBAL_SIS (FuelOnBoard) >= GetFuelTankCapacity ())
+				{
+					snprintf (buf, sizeof (buf),
+							"TANKS FULL - RETRACTING SCOOP %.1fs (ORBIT LOCKED)",
+							rem);
+					drawSmallText (SIS_SCREEN_WIDTH >> 1, by, buf,
+							BUILD_COLOR_RGBA (0x60, 0xFF, 0xA0, 0xFF), ALIGN_CENTER);
+				}
+				else
+				{
+					snprintf (buf, sizeof (buf),
+							"RETRACTING SOLAR SCOOP %.1fs - ORBIT LOCKED", rem);
+					drawSmallText (SIS_SCREEN_WIDTH >> 1, by, buf,
+							BUILD_COLOR_RGBA (0xFF, 0xB8, 0x40, 0xFF), ALIGN_CENTER);
+				}
+			}
+			else if (OrbitalSys.selected_target == 0)
+			{
+				if (!optInfiniteFuel
+						&& GLOBAL_SIS (FuelOnBoard) >= GetFuelTankCapacity ())
+				{
+					drawSmallText (SIS_SCREEN_WIDTH >> 1, by,
+							"SOLAR ORBIT (STAR) - TANKS FULL / TAB: NEXT",
+							BUILD_COLOR_RGBA (0x60, 0xFF, 0xA0, 0xFF), ALIGN_CENTER);
+				}
+				else
+				{
+					drawSmallText (SIS_SCREEN_WIDTH >> 1, by,
+							"SOLAR ORBIT (STAR) - ENTER: DEPLOY SCOOP (10s) / TAB: NEXT",
+							BRIGHT_GREEN_COLOR, ALIGN_CENTER);
+				}
+			}
+			else
+			{
+				char tgt_buf[48];
+				const char *tgt_name;
+				if (OrbitalSys.selected_target == ORBITAL_TARGET_RIM)
+					tgt_name = "SYSTEM RIM";
+				else if (OrbitalSys.selected_target >= 0
+						&& OrbitalSys.selected_target < OrbitalSys.num_bodies)
+					tgt_name = OrbitalSys.bodies[OrbitalSys.selected_target].label;
+				else if (ORBITAL_TARGET_IS_LAGRANGE (OrbitalSys.selected_target))
+				{
+					formatLagrangeLabel (ORBITAL_TARGET_LAGRANGE_IDX (OrbitalSys.selected_target),
+							tgt_buf, sizeof (tgt_buf));
+					tgt_name = tgt_buf;
+				}
+				else
+					tgt_name = "TARGET";
+				snprintf (buf, sizeof (buf), "SOLAR ORBIT (STAR) - ENTER: AUTOPILOT -> %s",
+						tgt_name);
+				drawSmallText (SIS_SCREEN_WIDTH >> 1, by, buf,
+						BUILD_COLOR_RGBA (0x80, 0xF0, 0xB8, 0xFF), ALIGN_CENTER);
+			}
+			by -= line_h;
+		}
+		else if (Orbital_CanEnterOrbit ())
 		{
 			const ORBITAL_BODY *lb = &OrbitalSys.bodies[fs->orbit_lock_body];
 			snprintf (buf, sizeof (buf), "ORBIT (%s) - ENTER: SCAN / TAB: NEXT", lb->label);
@@ -2097,12 +3061,21 @@ drawHud (void)
 		else if (Orbital_GetLockedBody () >= 1)
 		{
 			const ORBITAL_BODY *lb = &OrbitalSys.bodies[fs->orbit_lock_body];
-			const char *tgt_name = (OrbitalSys.selected_target == ORBITAL_TARGET_RIM)
-					? "SYSTEM RIM"
-					: ((OrbitalSys.selected_target >= 1
-							&& OrbitalSys.selected_target < OrbitalSys.num_bodies)
-						? OrbitalSys.bodies[OrbitalSys.selected_target].label
-						: "TARGET");
+			char tgt_buf[48];
+			const char *tgt_name;
+			if (OrbitalSys.selected_target == ORBITAL_TARGET_RIM)
+				tgt_name = "SYSTEM RIM";
+			else if (OrbitalSys.selected_target >= 0
+					&& OrbitalSys.selected_target < OrbitalSys.num_bodies)
+				tgt_name = OrbitalSys.bodies[OrbitalSys.selected_target].label;
+			else if (ORBITAL_TARGET_IS_LAGRANGE (OrbitalSys.selected_target))
+			{
+				formatLagrangeLabel (ORBITAL_TARGET_LAGRANGE_IDX (OrbitalSys.selected_target),
+						tgt_buf, sizeof (tgt_buf));
+				tgt_name = tgt_buf;
+			}
+			else
+				tgt_name = "TARGET";
 			snprintf (buf, sizeof (buf), "ORBIT (%s) - ENTER: AUTOPILOT -> %s",
 					lb->label, tgt_name);
 			drawSmallText (SIS_SCREEN_WIDTH >> 1, by, buf,
@@ -2113,12 +3086,21 @@ drawHud (void)
 		else if (fs->mode == ORBITAL_MODE_AUTOPILOT && OrbitalSys.plan.valid)
 		{
 			const ORBITAL_FLIGHT_PLAN *pl = &OrbitalSys.plan;
-			const char *tgt_name = (pl->target_body == ORBITAL_TARGET_RIM)
-					? "SYSTEM RIM"
-					: ((pl->target_body >= 1 && pl->target_body < OrbitalSys.num_bodies)
-						? OrbitalSys.bodies[pl->target_body].label
-						: "TARGET");
+			char tgt_buf[48];
+			const char *tgt_name;
 			double rem_eta = pl->eta_sec - pl->elapsed_sec;
+			if (pl->target_body == ORBITAL_TARGET_RIM)
+				tgt_name = "SYSTEM RIM";
+			else if (pl->target_body >= 0 && pl->target_body < OrbitalSys.num_bodies)
+				tgt_name = OrbitalSys.bodies[pl->target_body].label;
+			else if (ORBITAL_TARGET_IS_LAGRANGE (pl->target_body))
+			{
+				formatLagrangeLabel (ORBITAL_TARGET_LAGRANGE_IDX (pl->target_body),
+						tgt_buf, sizeof (tgt_buf));
+				tgt_name = tgt_buf;
+			}
+			else
+				tgt_name = "TARGET";
 			if (rem_eta < 0.0)
 				rem_eta = 0.0;
 			if (pl->num_hops >= 2 && pl->active_hop == 0
@@ -2150,7 +3132,7 @@ drawHud (void)
 			by -= line_h;
 		}
 		else if (fs->mode == ORBITAL_MODE_MANUAL
-				&& fs->assist_body >= 1
+				&& fs->assist_body >= 0
 				&& fs->assist_body < OrbitalSys.num_bodies)
 		{
 			const ORBITAL_BODY *ab = &OrbitalSys.bodies[fs->assist_body];
@@ -2182,6 +3164,1136 @@ drawHud (void)
 	}
 }
 
+/* ============================================================================
+ * First-Person Precursor Bridge / Cockpit View (V)
+ * Classic Frontier/Elite-style 3D perspective projection over the 2D orbital
+ * plane: 360-degree yawing starfield, depth-sorted HD planets/shadows/rings,
+ * 3D perspective orbit rings & dotted Lambert/MGA autopilot highway,
+ * prograde/retrograde canopy markers, heading compass tape, and clickable view.
+ * ============================================================================ */
+
+typedef struct
+{
+	double fx, fy;       /* Forward unit vector (along flagship heading) */
+	double rx, ry;       /* Right unit vector (90 deg CW in screen plane) */
+	double cam_x, cam_y; /* World position of bridge camera */
+	double cam_elev;     /* Elevation above the ecliptic plane (OU) */
+	double cos_p, sin_p; /* Gentle downward pitch angle */
+	double cos_r, sin_r; /* Subtle dynamic roll angle when turning */
+	double focal;        /* Perspective focal length (pixels) */
+	double cx, cy;       /* Horizon vanishing point (pixels) */
+	double near_z;       /* Near clip plane (OU) */
+} BRIDGE_CAM;
+
+static void
+setupBridgeCamera (BRIDGE_CAM *bc)
+{
+	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+	double w = (double)SIS_SCREEN_WIDTH;
+	double h = (double)SIS_SCREEN_HEIGHT;
+	double elev = 58.0;
+	double pitch = 0.058;
+	double zoom_scale = 1.0;
+
+	/* Lower bridge elevation slightly when orbiting close to a small moon/station
+	 * so its horizon & curvature fill the canopy naturally. */
+	if (fs->mode == ORBITAL_MODE_ORBIT_LOCK
+			&& fs->orbit_lock_body >= 0
+			&& fs->orbit_lock_body < OrbitalSys.num_bodies)
+	{
+		const ORBITAL_BODY *lb = &OrbitalSys.bodies[fs->orbit_lock_body];
+		if (lb->kind == ORBITAL_BODY_STAR)
+		{
+			elev = 54.0;
+			pitch = 0.048;
+		}
+		else
+		{
+			elev = (lb->kind == ORBITAL_BODY_MOON) ? 26.0 : 42.0;
+			pitch = 0.045;
+		}
+	}
+	else if (OrbitalSys.nearest_dist < 400.0)
+	{
+		double t = OrbitalSys.nearest_dist / 400.0;
+		elev = 28.0 + 30.0 * t;
+	}
+
+	/* Allow 0/-/= zoom modifier to act as bridge telephoto / wide-FOV optics */
+	if (OrbitalView.zoom_mod > 1e-6)
+	{
+		zoom_scale = pow (OrbitalView.zoom_mod, 0.42);
+		if (zoom_scale < 0.55) zoom_scale = 0.55;
+		if (zoom_scale > 3.60) zoom_scale = 3.60;
+	}
+
+	bc->fx = cos (fs->heading);
+	bc->fy = sin (fs->heading);
+	bc->rx = -bc->fy;
+	bc->ry = bc->fx;
+	bc->cam_x = fs->x;
+	bc->cam_y = fs->y;
+	bc->cam_elev = elev;
+	bc->cos_p = cos (pitch);
+	bc->sin_p = sin (pitch);
+	bc->cos_r = cos (OrbitalView.bridge_roll);
+	bc->sin_r = sin (OrbitalView.bridge_roll);
+	/* ~78 deg base horizontal FOV */
+	bc->focal = (w * 0.5 / 0.81) * zoom_scale;
+	bc->cx = w * 0.5;
+	bc->cy = h * 0.435;
+	bc->near_z = 5.0;
+}
+
+static void
+bridgeWorldToCam (const BRIDGE_CAM *bc, double wx, double wy, double wz,
+		double *ox, double *oy, double *oz)
+{
+	double dx = wx - bc->cam_x;
+	double dy = wy - bc->cam_y;
+	double fwd = dx * bc->fx + dy * bc->fy;
+	double right = dx * bc->rx + dy * bc->ry;
+	double down = bc->cam_elev - wz;
+
+	*ox = right;
+	*oy = down * bc->cos_p - fwd * bc->sin_p;
+	*oz = fwd * bc->cos_p + down * bc->sin_p;
+}
+
+static BOOLEAN
+bridgeProjectCam (const BRIDGE_CAM *bc, double px, double py, double pz,
+		double *sx, double *sy)
+{
+	double inv_z, rx, ry;
+	if (pz <= bc->near_z)
+		return FALSE;
+	inv_z = bc->focal / pz;
+	rx = (px * bc->cos_r - py * bc->sin_r) * inv_z;
+	ry = (px * bc->sin_r + py * bc->cos_r) * inv_z;
+	*sx = bc->cx + rx;
+	*sy = bc->cy + ry;
+	return TRUE;
+}
+
+static BOOLEAN
+bridgeProjectWorld (const BRIDGE_CAM *bc, double wx, double wy, double wz,
+		double *sx, double *sy, double *out_z)
+{
+	double px, py, pz;
+	bridgeWorldToCam (bc, wx, wy, wz, &px, &py, &pz);
+	if (out_z)
+		*out_z = pz;
+	return bridgeProjectCam (bc, px, py, pz, sx, sy);
+}
+
+static BOOLEAN
+bridgeClipSegment3D (const BRIDGE_CAM *bc,
+		double ax, double ay, double az,
+		double bx, double by, double bz,
+		double *sx0, double *sy0, double *sx1, double *sy1)
+{
+	double x0, y0, z0, x1, y1, z1;
+	bridgeWorldToCam (bc, ax, ay, az, &x0, &y0, &z0);
+	bridgeWorldToCam (bc, bx, by, bz, &x1, &y1, &z1);
+
+	if (z0 <= bc->near_z && z1 <= bc->near_z)
+		return FALSE;
+
+	if (z0 <= bc->near_z)
+	{
+		double t = (bc->near_z + 0.01 - z0) / (z1 - z0);
+		x0 += (x1 - x0) * t;
+		y0 += (y1 - y0) * t;
+		z0 = bc->near_z + 0.01;
+	}
+	else if (z1 <= bc->near_z)
+	{
+		double t = (bc->near_z + 0.01 - z1) / (z0 - z1);
+		x1 += (x0 - x1) * t;
+		y1 += (y0 - y1) * t;
+		z1 = bc->near_z + 0.01;
+	}
+
+	return (BOOLEAN)(bridgeProjectCam (bc, x0, y0, z0, sx0, sy0)
+			&& bridgeProjectCam (bc, x1, y1, z1, sx1, sy1));
+}
+
+static void
+drawBridgeSegment3D (const BRIDGE_CAM *bc,
+		double ax, double ay, double az,
+		double bx, double by, double bz, BYTE thickness)
+{
+	double sx0, sy0, sx1, sy1;
+	if (bridgeClipSegment3D (bc, ax, ay, az, bx, by, bz, &sx0, &sy0, &sx1, &sy1))
+		drawViewportLine (sx0, sy0, sx1, sy1, thickness);
+}
+
+static void
+drawBridgeCircle3D (const BRIDGE_CAM *bc, double cx, double cy, double r,
+		int segs, BOOLEAN dashed, BYTE thickness)
+{
+	int i;
+	double step;
+	if (r < 2.0 || segs < 12)
+		return;
+	step = (2.0 * M_PI) / (double)segs;
+	for (i = 0; i < segs; ++i)
+	{
+		double a0, a1;
+		if (dashed && (i & 1))
+			continue;
+		a0 = (double)i * step;
+		a1 = a0 + step;
+		drawBridgeSegment3D (bc,
+				cx + cos (a0) * r, cy + sin (a0) * r, 0.0,
+				cx + cos (a1) * r, cy + sin (a1) * r, 0.0,
+				thickness);
+	}
+}
+
+static void
+drawBridgeStarfield (const BRIDGE_CAM *bc)
+{
+	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+	int w = SIS_SCREEN_WIDTH;
+	int h = SIS_SCREEN_HEIGHT;
+	RECT bg = { { 0, 0 }, { (COORD)w, (COORD)h } };
+	int i;
+
+	SetContextForeGroundColor (BUILD_COLOR_RGBA (0x02, 0x04, 0x0A, 0xFF));
+	DrawFilledRectangle (&bg);
+
+	/* 180 deterministic stars distributed across the full 360-degree celestial dome */
+	for (i = 0; i < 180; ++i)
+	{
+		unsigned int h1 = (unsigned int)(i * 2654435761u + 137u);
+		unsigned int h2 = (unsigned int)(i * 2246822519u + 911u);
+		double az = ((double)(h1 & 0xFFFF) / 65536.0) * (2.0 * M_PI);
+		double el = (((double)(h2 & 0xFFFF) / 65536.0) - 0.5) * 1.45;
+		double d_az = Orbital_WrapAngle (az - fs->heading);
+		double fwd = cos (el) * cos (d_az);
+		double right = cos (el) * sin (d_az);
+		double down = -sin (el);
+		double px, py, pz, sx, sy;
+
+		if (fwd <= 0.12)
+			continue;
+
+		px = right;
+		py = down * bc->cos_p - fwd * bc->sin_p;
+		pz = fwd * bc->cos_p + down * bc->sin_p;
+		if (pz <= 0.10)
+			continue;
+
+		sx = bc->cx + (px * bc->cos_r - py * bc->sin_r) * (bc->focal / pz);
+		sy = bc->cy + (px * bc->sin_r + py * bc->cos_r) * (bc->focal / pz);
+		if (sx >= 1.0 && sx < (double)(w - 2) && sy >= 1.0 && sy < (double)(h - 2))
+		{
+			BYTE br = (BYTE)(95 + (h1 >> 24) % 155);
+			int sz = ((h2 & 15) == 0 && IS_HD) ? 2 : 1;
+			RECT dot;
+			if ((h1 & 7) == 0)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (br, (BYTE)(br * 7 / 8), 0xFF, 0xFF));
+			else if ((h1 & 7) == 1)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, (BYTE)(br * 7 / 8), (BYTE)(br * 3 / 4), 0xFF));
+			else
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (br, br, br, 0xFF));
+			dot.corner.x = (COORD)floor (sx);
+			dot.corner.y = (COORD)floor (sy);
+			dot.extent.width = (COORD)sz;
+			dot.extent.height = (COORD)sz;
+			DrawFilledRectangle (&dot);
+		}
+	}
+
+	/* Faint ecliptic horizon line across the canopy */
+	{
+		double lx = -bc->cos_r * (double)w;
+		double ly = -bc->sin_r * (double)w;
+		double hy = bc->cy - bc->sin_p * bc->focal;
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x10, 0x26, 0x36, 0xFF));
+		drawViewportLine (bc->cx + lx, hy + ly, bc->cx - lx, hy - ly, 1);
+	}
+}
+
+static void
+drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
+{
+	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+	int w = SIS_SCREEN_WIDTH - 1;
+	int h = SIS_SCREEN_HEIGHT - 1;
+	BYTE thin = 1;
+	BYTE traj_w = (BYTE)(IS_HD ? 2 : 1);
+	int order[ORBITAL_MAX_BODIES];
+	double depth[ORBITAL_MAX_BODIES];
+	int i, j, n_vis = 0;
+
+	/* 1. 3D Perspective Planet & Moon Orbit Rings */
+	for (i = 1; i < OrbitalSys.num_bodies; ++i)
+	{
+		const ORBITAL_BODY *b = &OrbitalSys.bodies[i];
+		const ORBITAL_BODY *p;
+		double dist_to_parent;
+
+		if (b->parent_index < 0)
+			continue;
+		p = &OrbitalSys.bodies[b->parent_index];
+		dist_to_parent = hypot (fs->x - p->x, fs->y - p->y);
+		if (b->kind == ORBITAL_BODY_MOON
+				&& dist_to_parent > 2600.0
+				&& OrbitalSys.selected_target != i
+				&& hovered_body != i)
+			continue;
+
+		SetContextForeGroundColor (b->orbit_color);
+		drawBridgeCircle3D (bc, p->x, p->y, b->orbit_dist,
+				(b->kind == ORBITAL_BODY_MOON) ? 36 : 72, TRUE, thin);
+	}
+
+	/* 1b. Locked Stable Orbit Ring (drawn unconditionally so it remains visible
+	 * even when spinning on the bridge deck while the body's center is off-axis) */
+	if (fs->mode == ORBITAL_MODE_ORBIT_LOCK
+			&& fs->orbit_lock_body >= 0
+			&& fs->orbit_lock_body < OrbitalSys.num_bodies)
+	{
+		const ORBITAL_BODY *lb = &OrbitalSys.bodies[fs->orbit_lock_body];
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x40, 0xFF, 0x70, 0xFF));
+		drawBridgeCircle3D (bc, lb->x, lb->y, lb->orbit_radius, 48, FALSE, thin);
+	}
+
+	/* 2. 3D Perspective Lagrange L1 / L2 / L4 / L5 Beacons */
+	for (i = 0; i < OrbitalSys.num_lagrange; ++i)
+	{
+		const ORBITAL_LAGRANGE_PT *lp = &OrbitalSys.lagrange[i];
+		int kind = (lp->kind == 1 || lp->kind == 2 || lp->kind == 4 || lp->kind == 5)
+				? (int)lp->kind : 1;
+		BOOLEAN is_trojan = (BOOLEAN)(kind == 4 || kind == 5);
+		BOOLEAN is_llocked = (fs->mode == ORBITAL_MODE_LAGRANGE_LOCK
+				&& fs->lagrange_lock_idx == i);
+		BOOLEAN is_selected = (OrbitalSys.selected_target == ORBITAL_TARGET_MAKE_LAGRANGE (i));
+		double sx, sy, pz;
+
+		if (!bridgeProjectWorld (bc, lp->x, lp->y, 0.0, &sx, &sy, &pz))
+			continue;
+		if (!is_llocked && !is_selected)
+		{
+			if (!is_trojan && pz >= 4500.0)
+				continue;
+			if (is_trojan && pz >= 5500.0)
+				continue;
+		}
+		if (sx >= -20.0 && sx <= (double)(w + 20) && sy >= -20.0 && sy <= (double)(h + 20))
+		{
+			BOOLEAN show_label;
+			double marker_r;
+			if (is_trojan)
+			{
+				BOOLEAN is_close = (BOOLEAN)(pz < 1800.0);
+				double r = (is_llocked || is_selected || is_close)
+						? ((double)RES_SCALE (1) * 3.5)
+						: ((double)RES_SCALE (1) * 2.2);
+				double tx0 = sx;
+				double ty0 = sy - r;
+				double tx1 = sx + r * 0.866;
+				double ty1 = sy + r * 0.5;
+				double tx2 = sx - r * 0.866;
+				double ty2 = sy + r * 0.5;
+				marker_r = r;
+
+				if (is_selected)
+					SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+				else if (is_llocked)
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x60, 0xFF, 0xE0, 0xFF));
+				else if (is_close)
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x38, 0xC0, 0xCC, 0xFF));
+				else
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x1C, 0x62, 0x74, 0xFF));
+
+				drawViewportLine (tx0, ty0, tx1, ty1, thin);
+				drawViewportLine (tx1, ty1, tx2, ty2, thin);
+				drawViewportLine (tx2, ty2, tx0, ty0, thin);
+				show_label = (BOOLEAN)(is_llocked || is_selected
+						|| (is_close && sy < (double)(SIS_SCREEN_HEIGHT - RES_SCALE (24))));
+			}
+			else
+			{
+				double dm = (double)RES_SCALE (3);
+				marker_r = dm;
+				if (is_selected)
+					SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+				else if (is_llocked)
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x60, 0xFF, 0xE0, 0xFF));
+				else
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x28, 0xA8, 0xC8, 0xFF));
+				drawViewportLine (sx, sy - dm, sx + dm, sy, thin);
+				drawViewportLine (sx + dm, sy, sx, sy + dm, thin);
+				drawViewportLine (sx, sy + dm, sx - dm, sy, thin);
+				drawViewportLine (sx - dm, sy, sx, sy - dm, thin);
+				show_label = (BOOLEAN)(is_llocked || is_selected
+						|| (pz < 1400.0 && sy < (double)(SIS_SCREEN_HEIGHT - RES_SCALE (24))));
+			}
+
+			if (is_selected)
+			{
+				int bx = (int)floor (sx + 0.5);
+				int by = (int)floor (sy + 0.5);
+				int br = (int)ceil (marker_r) + RES_SCALE (4);
+				int arm = RES_SCALE (4);
+				BYTE b_thick = IS_HD ? 2 : thin;
+				SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+				drawViewportLine (bx - br, by - br, bx - br + arm, by - br, b_thick);
+				drawViewportLine (bx - br, by - br, bx - br, by - br + arm, b_thick);
+				drawViewportLine (bx + br, by - br, bx + br - arm, by - br, b_thick);
+				drawViewportLine (bx + br, by - br, bx + br, by - br + arm, b_thick);
+				drawViewportLine (bx - br, by + br, bx - br + arm, by + br, b_thick);
+				drawViewportLine (bx - br, by + br, bx - br, by + br - arm, b_thick);
+				drawViewportLine (bx + br, by + br, bx + br - arm, by + br, b_thick);
+				drawViewportLine (bx + br, by + br, bx + br, by + br - arm, b_thick);
+			}
+
+			if (show_label)
+			{
+				char ltag[64];
+				int max_label_y = SIS_SCREEN_HEIGHT - RES_SCALE (32) - 1;
+				int label_y = (int)sy + (is_selected
+						? ((int)ceil (marker_r) + RES_SCALE (11))
+						: RES_SCALE (9));
+				Color lcol = (is_selected || is_llocked) ? BRIGHT_GREEN_COLOR
+						: (is_trojan
+							? BUILD_COLOR_RGBA (0x44, 0xB8, 0xC8, 0xFF)
+							: BUILD_COLOR_RGBA (0x48, 0xCC, 0xE8, 0xFF));
+
+				if (label_y > max_label_y)
+					label_y = max_label_y;
+				if (label_y < RES_SCALE (22))
+					label_y = RES_SCALE (22);
+
+				if (is_selected)
+				{
+					char llabel[48];
+					double d_world = hypot (fs->x - lp->x, fs->y - lp->y);
+					formatLagrangeLabel (i, llabel, sizeof (llabel));
+					snprintf (ltag, sizeof (ltag), "%s (%.0f)", llabel, d_world);
+				}
+				else if (is_llocked)
+					snprintf (ltag, sizeof (ltag), "L%d LOCKED", kind);
+				else
+					snprintf (ltag, sizeof (ltag), "L%d", kind);
+				drawSmallText ((int)sx, label_y, ltag, lcol, ALIGN_CENTER);
+			}
+		}
+	}
+
+	/* 3. Depth-Sort Celestial Bodies (Painter's Algorithm: farthest -> nearest) */
+	for (i = 0; i < OrbitalSys.num_bodies; ++i)
+	{
+		double px, py, pz;
+		bridgeWorldToCam (bc, OrbitalSys.bodies[i].x, OrbitalSys.bodies[i].y, 0.0,
+				&px, &py, &pz);
+		if (pz > bc->near_z)
+		{
+			order[n_vis] = i;
+			depth[n_vis] = pz;
+			n_vis++;
+		}
+	}
+	for (i = 1; i < n_vis; ++i)
+	{
+		int key_o = order[i];
+		double key_d = depth[i];
+		j = i - 1;
+		while (j >= 0 && depth[j] < key_d)
+		{
+			order[j + 1] = order[j];
+			depth[j + 1] = depth[j];
+			--j;
+		}
+		order[j + 1] = key_o;
+		depth[j + 1] = key_d;
+	}
+
+	for (i = 0; i < n_vis; ++i)
+	{
+		int b_idx = order[i];
+		ORBITAL_BODY *b = &OrbitalSys.bodies[b_idx];
+		double sx_d, sy_d, pz;
+		int bx, by;
+		double scale_at_b, sr;
+		BOOLEAN is_locked = (fs->mode == ORBITAL_MODE_ORBIT_LOCK
+				&& fs->orbit_lock_body == b_idx);
+		BOOLEAN is_assist = (fs->mode == ORBITAL_MODE_MANUAL
+				&& fs->assist_body == b_idx);
+		BOOLEAN assist_flash_on = (BOOLEAN)(is_assist
+				&& (fs->assist_active || fmod (fs->assist_flash_timer, 0.50) < 0.25));
+		BOOLEAN is_selected = (OrbitalSys.selected_target == b_idx);
+		BOOLEAN is_hovered = (hovered_body == b_idx);
+
+		if (!bridgeProjectWorld (bc, b->x, b->y, 0.0, &sx_d, &sy_d, &pz))
+			continue;
+
+		scale_at_b = bc->focal / pz;
+		sr = b->surf_radius * scale_at_b;
+		bx = (int)floor (sx_d + 0.5);
+		by = (int)floor (sy_d + 0.5);
+
+		if (bx + (int)sr + 220 < 0 || bx - (int)sr - 220 > w
+				|| by + (int)sr + 220 < 0 || by - (int)sr - 220 > h)
+			continue;
+
+		/* Capture orbit ring around nearby / targeted bodies (locked ring already drawn in 1b) */
+		if (!is_locked
+				&& ((b_idx >= 1 && (pz < 2200.0 || is_selected || is_hovered || is_assist))
+					|| (b_idx == 0 && (is_selected || is_hovered || is_assist))))
+		{
+			if (is_assist)
+				SetContextForeGroundColor (fs->assist_active
+						? BUILD_COLOR_RGBA (0x50, 0xFF, 0xD8, 0xFF)
+						: (assist_flash_on
+							? BUILD_COLOR_RGBA (0xFF, 0xE0, 0x40, 0xFF)
+							: BUILD_COLOR_RGBA (0x68, 0x58, 0x20, 0xFF)));
+			else if (is_selected || is_hovered)
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x58, 0xD8, 0x98, 0xFF));
+			else
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x24, 0x48, 0x5C, 0xFF));
+
+			drawBridgeCircle3D (bc, b->x, b->y, b->orbit_radius, 40,
+					(BOOLEAN)(!assist_flash_on), thin);
+		}
+
+		if (b->kind == ORBITAL_BODY_STAR)
+		{
+			FRAME best_sun = getBestNativeSunFrame ();
+			double draw_sr = (sr > (double)RES_SCALE (3)) ? sr : (double)RES_SCALE (3);
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (
+					b->fill_color.r, b->fill_color.g, b->fill_color.b, 42));
+			drawClippedDisc ((double)bx, (double)by, draw_sr * 1.25, 0, 0, w, h);
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (
+					b->fill_color.r, b->fill_color.g, b->fill_color.b, 80));
+			drawClippedDisc ((double)bx, (double)by, draw_sr * 0.96, 0, 0, w, h);
+			if (best_sun && draw_sr >= (double)RES_SCALE (4))
+				drawScaledStamp (best_sun, bx, by, draw_sr * 2.05);
+			else
+			{
+				SetContextForeGroundColor (b->fill_color);
+				drawClippedDisc ((double)bx, (double)by, draw_sr, 0, 0, w, h);
+			}
+		}
+		else if (b->is_special)
+		{
+			double draw_sr = (sr > (double)RES_SCALE (2)) ? sr : (double)RES_SCALE (2);
+			if (b->desc_copy.data_index == HIERARCHY_STARBASE
+					|| b->desc_copy.data_index == PRECURSOR_STARBASE
+					|| b->desc_copy.data_index == DESTROYED_STARBASE)
+			{
+				double dist_sun = hypot (b->x, b->y);
+				double sw_x = (dist_sun > 1.0) ? (-b->x / dist_sun) : 1.0;
+				double sw_y = (dist_sun > 1.0) ? (-b->y / dist_sun) : 0.0;
+				double vx_b = b->x - bc->cam_x;
+				double vy_b = b->y - bc->cam_y;
+				double h_len = hypot (vx_b, vy_b);
+				double v_len = sqrt (h_len * h_len + bc->cam_elev * bc->cam_elev);
+				double ux = (h_len > 1e-4) ? (vx_b / h_len) : bc->fx;
+				double uy = (h_len > 1e-4) ? (vy_b / h_len) : bc->fy;
+				double cos_a = (v_len > 1e-4) ? (h_len / v_len) : 1.0;
+				double sin_a = (v_len > 1e-4) ? (bc->cam_elev / v_len) : 0.0;
+				double fwd_l = sw_x * ux + sw_y * uy;
+				double right_l = sw_x * (-uy) + sw_y * ux;
+				double cy_l = -fwd_l * sin_a;
+				double sun_lx = right_l * bc->cos_r - cy_l * bc->sin_r;
+				double sun_ly = right_l * bc->sin_r + cy_l * bc->cos_r;
+				double sun_lz = -fwd_l * cos_a;
+				double orbit_yaw = atan2 (bc->cam_y - b->y, bc->cam_x - b->x);
+				double elev_pitch = atan2 (bc->cam_elev, (h_len > 10.0) ? h_len : 10.0);
+				if (elev_pitch > 0.45) elev_pitch = 0.45;
+				drawVectorStarbase (b, bx, by, draw_sr * 0.92,
+						(BOOLEAN)(b->desc_copy.data_index == DESTROYED_STARBASE),
+						orbit_yaw, elev_pitch * 0.55 + 0.08, OrbitalView.bridge_roll,
+						sun_lx, sun_ly, sun_lz);
+			}
+			else if (SpaceJunkFrame && draw_sr >= (double)RES_SCALE (3))
+			{
+				FRAME st_frame = SetAbsFrameIndex (SpaceJunkFrame, b->special_frame_idx);
+				drawScaledStamp (st_frame, bx, by, draw_sr * 2.0);
+			}
+			else
+			{
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x80, 0xD8, 0xFF, 0xFF));
+				drawClippedDisc ((double)bx, (double)by, draw_sr, 0, 0, w, h);
+			}
+		}
+		else
+		{
+			FRAME sphere = b->owns_orbit_tex ? b->desc_copy.orbit.SphereFrame : 0;
+			FRAME overlay = b->owns_orbit_tex ? b->desc_copy.orbit.ObjectFrame : 0;
+			double min_r = (double)RES_SCALE (b->kind == ORBITAL_BODY_PLANET ? 2 : 1);
+			double drawn_r = (sr > min_r) ? sr : min_r;
+			/* Exact 3D camera-to-body line-of-sight sun light vector (full/gibbous/quarter/crescent/backlit) */
+			double dist_sun = hypot (b->x, b->y);
+			double sw_x = (dist_sun > 1.0) ? (-b->x / dist_sun) : 1.0;
+			double sw_y = (dist_sun > 1.0) ? (-b->y / dist_sun) : 0.0;
+			double vx_b = b->x - bc->cam_x;
+			double vy_b = b->y - bc->cam_y;
+			double h_len = hypot (vx_b, vy_b);
+			double v_len = sqrt (h_len * h_len + bc->cam_elev * bc->cam_elev);
+			double ux = (h_len > 1e-4) ? (vx_b / h_len) : bc->fx;
+			double uy = (h_len > 1e-4) ? (vy_b / h_len) : bc->fy;
+			double cos_a = (v_len > 1e-4) ? (h_len / v_len) : 1.0;
+			double sin_a = (v_len > 1e-4) ? (bc->cam_elev / v_len) : 0.0;
+			double fwd_l = sw_x * ux + sw_y * uy;
+			double right_l = sw_x * (-uy) + sw_y * ux;
+			double cy_l = -fwd_l * sin_a;
+			double sun_lx = right_l * bc->cos_r - cy_l * bc->sin_r;
+			double sun_ly = right_l * bc->sin_r + cy_l * bc->cos_r;
+			double sun_lz = -fwd_l * cos_a;
+
+			if (sphere && sr >= (double)RES_SCALE (3))
+			{
+				RECT sfr;
+				GetFrameRect (sphere, &sfr);
+				drawn_r = drawScaledStamp (sphere, bx, by, sr * 2.02);
+				if (drawn_r < min_r)
+					drawn_r = sr;
+				if (drawn_r >= (double)RES_SCALE (4))
+					drawDirectionalShadowAndEclipse (b, bx, by, drawn_r, scale_at_b,
+							sun_lx, sun_ly, sun_lz, TRUE, -uy, ux);
+				if (overlay && sfr.extent.width > 0)
+				{
+					RECT ofr;
+					int omax;
+					GetFrameRect (overlay, &ofr);
+					omax = (ofr.extent.width > ofr.extent.height)
+							? ofr.extent.width : ofr.extent.height;
+					drawScaledStamp (overlay, bx, by,
+							(double)omax * (drawn_r * 2.0) / (double)sfr.extent.width);
+				}
+			}
+			else
+			{
+				SetContextForeGroundColor (b->fill_color);
+				drawClippedDisc ((double)bx, (double)by, drawn_r, 0, 0, w, h);
+				if (drawn_r >= (double)RES_SCALE (4))
+					drawDirectionalShadowAndEclipse (b, bx, by, drawn_r, scale_at_b,
+							sun_lx, sun_ly, sun_lz, TRUE, -uy, ux);
+			}
+
+			if (b->is_shielded)
+				drawSlaveShieldRing ((double)bx, (double)by, drawn_r * 1.07, 0, 0, w, h);
+		}
+
+		/* Selection / hover / orbit-assist brackets & range tag */
+		if (b_idx >= 0 && (is_selected || is_hovered || is_assist))
+		{
+			int br = (int)floor (((sr > (double)RES_SCALE (3)) ? sr : (double)RES_SCALE (3))
+					+ RES_SCALE (5));
+			int arm = RES_SCALE (5);
+			BYTE b_thick = (IS_HD && (is_selected || assist_flash_on)) ? 2 : thin;
+			if (is_assist)
+				SetContextForeGroundColor (fs->assist_active
+						? BUILD_COLOR_RGBA (0x50, 0xFF, 0xD8, 0xFF)
+						: (assist_flash_on
+							? BUILD_COLOR_RGBA (0xFF, 0xE8, 0x48, 0xFF)
+							: BUILD_COLOR_RGBA (0x80, 0x6A, 0x24, 0xFF)));
+			else
+				SetContextForeGroundColor (is_selected
+						? BRIGHT_GREEN_COLOR
+						: BUILD_COLOR_RGBA (0x80, 0xF0, 0xFF, 0xFF));
+
+			drawViewportLine (bx - br, by - br, bx - br + arm, by - br, b_thick);
+			drawViewportLine (bx - br, by - br, bx - br, by - br + arm, b_thick);
+			drawViewportLine (bx + br, by - br, bx + br - arm, by - br, b_thick);
+			drawViewportLine (bx + br, by - br, bx + br, by - br + arm, b_thick);
+			drawViewportLine (bx - br, by + br, bx - br + arm, by + br, b_thick);
+			drawViewportLine (bx - br, by + br, bx - br, by + br - arm, b_thick);
+			drawViewportLine (bx + br, by + br, bx + br - arm, by + br, b_thick);
+			drawViewportLine (bx + br, by + br, bx + br, by + br - arm, b_thick);
+		}
+
+		if ((b_idx == 0 && (is_selected || is_hovered || is_locked || is_assist))
+				|| (b_idx >= 1 && (is_selected || is_hovered || is_locked || is_assist
+					|| (b->kind == ORBITAL_BODY_PLANET && pz < 18000.0)
+					|| (b->kind == ORBITAL_BODY_MOON && pz < 2200.0))))
+		{
+			char tag[48];
+			double d_world = hypot (fs->x - b->x, fs->y - b->y);
+			int loff = (int)sr;
+			int label_y;
+			int max_label_y = SIS_SCREEN_HEIGHT - RES_SCALE (34);
+			if (loff < RES_SCALE (5))
+				loff = RES_SCALE (5);
+			if (loff > RES_SCALE (52))
+				loff = RES_SCALE (52);
+			label_y = by + loff + RES_SCALE (9);
+			if (label_y > max_label_y)
+				label_y = max_label_y;
+			if (label_y < RES_SCALE (22))
+				label_y = RES_SCALE (22);
+			if (is_selected || is_hovered || is_assist)
+				snprintf (tag, sizeof (tag), "%s (%.0f)", b->label, d_world);
+			else
+				snprintf (tag, sizeof (tag), "%s", b->label);
+			if (!(is_locked && label_y >= max_label_y - RES_SCALE (4)))
+			{
+				drawSmallText (bx, label_y, tag,
+						is_selected ? BRIGHT_GREEN_COLOR
+						: (is_hovered ? WHITE_COLOR : BUILD_COLOR_RGBA (0x8C, 0xB0, 0xCC, 0xFF)),
+						ALIGN_CENTER);
+			}
+		}
+	}
+
+	/* 4. Alien NPC Vessels in 3D Perspective */
+	for (i = 0; i < ORBITAL_MAX_NPCS; ++i)
+	{
+		const ORBITAL_NPC_SLOT *slot = &OrbitalSys.npcs[i];
+		double sx, sy, pz;
+		if (!slot->active)
+			continue;
+		if (!bridgeProjectWorld (bc, slot->ship.x, slot->ship.y, 0.0, &sx, &sy, &pz))
+			continue;
+		if (sx >= -24.0 && sx <= (double)(w + 24) && sy >= -24.0 && sy <= (double)(h + 24))
+		{
+			double r_npc = (22.0 / pz) * bc->focal;
+			if (r_npc < (double)RES_SCALE (2)) r_npc = (double)RES_SCALE (2);
+			if (r_npc > (double)RES_SCALE (14)) r_npc = (double)RES_SCALE (14);
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0x58, 0x48, 0xFF));
+			drawViewportLine (sx, sy - r_npc, sx + r_npc, sy, traj_w);
+			drawViewportLine (sx + r_npc, sy, sx, sy + r_npc, traj_w);
+			drawViewportLine (sx, sy + r_npc, sx - r_npc, sy, traj_w);
+			drawViewportLine (sx - r_npc, sy, sx, sy - r_npc, traj_w);
+		}
+	}
+
+	/* 5. 3D Gravity-Projected Trajectory Ribbon (hidden when locked in stable orbit) */
+	if (OrbitalSys.num_predict > 1 && fs->mode != ORBITAL_MODE_ORBIT_LOCK)
+	{
+		double px = fs->x, py = fs->y;
+		for (i = 0; i < OrbitalSys.num_predict; ++i)
+		{
+			Color seg_col;
+			double nx = OrbitalSys.predict[i].x;
+			double ny = OrbitalSys.predict[i].y;
+
+			if (OrbitalSys.predict[i].will_collide)
+				seg_col = BUILD_COLOR_RGBA (0xFF, 0x48, 0x38, 0xFF);
+			else if (OrbitalSys.predict[i].in_capture_band)
+				seg_col = BUILD_COLOR_RGBA (0x38, 0xFF, 0x78, 0xFF);
+			else
+			{
+				int fade = 210 - (i * 150) / ORBITAL_MAX_PREDICT_PTS;
+				if (fade < 45) fade = 45;
+				seg_col = BUILD_COLOR_RGBA (0x24, (BYTE)(fade * 3 / 4), (BYTE)fade, 0xFF);
+			}
+			SetContextForeGroundColor (seg_col);
+			drawBridgeSegment3D (bc, px, py, 0.0, nx, ny, 0.0, traj_w);
+			px = nx;
+			py = ny;
+		}
+	}
+
+	/* 6. 3D Dotted Lambert/MGA Autopilot Highway drawn OVER projected trajectory */
+	if (fs->mode == ORBITAL_MODE_AUTOPILOT
+			&& OrbitalSys.plan.valid
+			&& OrbitalSys.plan.num_pts > 1)
+	{
+		const ORBITAL_FLIGHT_PLAN *pl = &OrbitalSys.plan;
+		double dot_step = (double)RES_SCALE (6);
+		double dash_len = (double)RES_SCALE (1) * 2.4;
+		double accum = 0.0;
+		double prev_wx = fs->x, prev_wy = fs->y;
+		int dots_drawn = 0;
+		int hk;
+
+		for (i = 1; i < pl->num_pts; ++i)
+		{
+			double sx0, sy0, sx1, sy1;
+			Color dot_col = BUILD_COLOR_RGBA (0x68, 0xFF, 0xD4, 0xFF);
+
+			if (pl->pts[i].t <= pl->elapsed_sec)
+				continue;
+
+			if (pl->active_hop <= 0 && pl->num_hops >= 1 && !pl->hops[0].passed
+					&& pl->pts[i].t <= pl->hops[0].eta)
+				dot_col = BUILD_COLOR_RGBA (0xFF, 0xD0, 0x48, 0xFF);
+			else if (pl->active_hop <= 1 && pl->num_hops >= 2 && !pl->hops[1].passed
+					&& pl->pts[i].t <= pl->hops[1].eta)
+				dot_col = BUILD_COLOR_RGBA (0xFF, 0x98, 0x38, 0xFF);
+
+			if (bridgeClipSegment3D (bc, prev_wx, prev_wy, 0.0,
+					pl->pts[i].x, pl->pts[i].y, 0.0, &sx0, &sy0, &sx1, &sy1))
+			{
+				SetContextForeGroundColor (dot_col);
+				drawClippedDashedSegment (sx0, sy0, sx1, sy1,
+						0, 0, w, h, traj_w, dot_step, dash_len,
+						&accum, &dots_drawn, 260);
+			}
+			prev_wx = pl->pts[i].x;
+			prev_wy = pl->pts[i].y;
+		}
+
+		/* Slingshot periapsis diamonds in 3D */
+		for (hk = pl->active_hop; hk < pl->num_hops; ++hk)
+		{
+			double mx, my, pz;
+			if (!pl->hops[hk].passed && pl->hops[hk].eta > 0.2
+					&& bridgeProjectWorld (bc, pl->hops[hk].x, pl->hops[hk].y, 0.0,
+						&mx, &my, &pz))
+			{
+				double r_dm = (double)RES_SCALE (5);
+				Color mcol = (hk == 0)
+						? BUILD_COLOR_RGBA (0xFF, 0xD0, 0x48, 0xFF)
+						: BUILD_COLOR_RGBA (0xFF, 0x98, 0x38, 0xFF);
+				if (mx >= -30.0 && mx <= (double)(w + 30)
+						&& my >= -30.0 && my <= (double)(h + 30))
+				{
+					const char *tag = (pl->num_hops > 1)
+							? ((hk == 0) ? "SLING 1" : "SLING 2")
+							: "SLINGSHOT";
+					SetContextForeGroundColor (mcol);
+					drawViewportLine (mx, my - r_dm, mx + r_dm, my, thin);
+					drawViewportLine (mx + r_dm, my, mx, my + r_dm, thin);
+					drawViewportLine (mx, my + r_dm, mx - r_dm, my, thin);
+					drawViewportLine (mx - r_dm, my, mx, my - r_dm, thin);
+					drawSmallText ((int)mx, (int)my - RES_SCALE (7), tag, mcol, ALIGN_CENTER);
+				}
+			}
+		}
+
+		/* Predicted target intercept ring in 3D */
+		if ((pl->target_body >= 0 && pl->target_body < OrbitalSys.num_bodies)
+				|| ORBITAL_TARGET_IS_LAGRANGE (pl->target_body))
+		{
+			double target_r = ORBITAL_TARGET_IS_LAGRANGE (pl->target_body)
+					? ORBITAL_LAGRANGE_SNAP_RADIUS
+					: OrbitalSys.bodies[pl->target_body].orbit_radius;
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x68, 0xFF, 0xD4, 0xFF));
+			drawBridgeCircle3D (bc, pl->intercept_x, pl->intercept_y,
+					target_r, 36, TRUE, thin);
+		}
+	}
+}
+
+static void
+drawBridgeCanopyHud (const BRIDGE_CAM *bc)
+{
+	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+	int w = SIS_SCREEN_WIDTH;
+	int h = SIS_SCREEN_HEIGHT;
+	BYTE thin = 1;
+	BYTE med = (BYTE)(IS_HD ? 2 : 1);
+	double speed = hypot (fs->vx, fs->vy);
+	double cx = bc->cx;
+	double cy = bc->cy;
+
+	/* 1. Prograde (-o- green) & Retrograde (-x- amber) canopy flight-path markers */
+	if (speed > 8.0)
+	{
+		double v_ang = atan2 (fs->vy, fs->vx);
+		double d_pro = Orbital_WrapAngle (v_ang - fs->heading);
+		double d_ret = Orbital_WrapAngle (v_ang + M_PI - fs->heading);
+		double mr = (double)RES_SCALE (3);
+
+		if (fabs (d_pro) < 1.15)
+		{
+			double px = cx + tan (d_pro) * bc->focal * bc->cos_r;
+			double py = cy + tan (d_pro) * bc->focal * bc->sin_r;
+			if (px >= 8.0 && px <= (double)(w - 8) && py >= 12.0 && py <= (double)(h - 24))
+			{
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x48, 0xFF, 0x98, 0xFF));
+				drawClippedCircle (px, py, mr, 0, 0, w - 1, h - 1, FALSE, thin);
+				drawViewportLine (px - mr * 1.9, py, px - mr, py, thin);
+				drawViewportLine (px + mr, py, px + mr * 1.9, py, thin);
+				drawViewportLine (px, py - mr * 1.8, px, py - mr, thin);
+			}
+		}
+
+		if (fabs (d_ret) < 1.15)
+		{
+			double rx = cx + tan (d_ret) * bc->focal * bc->cos_r;
+			double ry = cy + tan (d_ret) * bc->focal * bc->sin_r;
+			if (rx >= 8.0 && rx <= (double)(w - 8) && ry >= 12.0 && ry <= (double)(h - 24))
+			{
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xB8, 0x38, 0xFF));
+				drawViewportLine (rx - mr, ry - mr, rx + mr, ry + mr, med);
+				drawViewportLine (rx + mr, ry - mr, rx - mr, ry + mr, med);
+				drawViewportLine (rx - mr * 1.8, ry, rx - mr, ry, thin);
+				drawViewportLine (rx + mr, ry, rx + mr * 1.8, ry, thin);
+			}
+		}
+	}
+
+	/* 2. Center Bore-Sight Reticle + Fly-By-Wire Target Heading Cue */
+	{
+		double r_in = (double)RES_SCALE (3);
+		double r_out = (double)RES_SCALE (8);
+		double h_err = Orbital_WrapAngle (fs->target_heading - fs->heading);
+
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x60, 0xD8, 0xF8, 0xFF));
+		drawViewportLine (cx - r_out, cy, cx - r_in, cy, thin);
+		drawViewportLine (cx + r_in, cy, cx + r_out, cy, thin);
+		drawViewportLine (cx, cy - r_out * 0.7, cx, cy - r_in, thin);
+		drawViewportLine (cx, cy + r_in, cx, cy + r_out * 0.7, thin);
+
+		if (OrbitalSys.boresight_mode)
+		{
+			int bs_hit = Orbital_FindBodyAlongHeading (0.095);
+			BOOLEAN locked_now = (BOOLEAN)((bs_hit >= 0 && bs_hit < OrbitalSys.num_bodies)
+					|| ORBITAL_TARGET_IS_LAGRANGE (bs_hit));
+			Color bs_col = locked_now
+					? BRIGHT_GREEN_COLOR
+					: BUILD_COLOR_RGBA (0x48, 0xD8, 0xF8, 0xFF);
+			SetContextForeGroundColor (bs_col);
+			drawClippedCircle (cx, cy, (double)RES_SCALE (11),
+					0, 0, w - 1, h - 1, (BOOLEAN)!locked_now, thin);
+			drawSmallText ((int)cx, (int)cy + RES_SCALE (18),
+					locked_now ? "BEAM LOCK" : "BEAM SCAN",
+					bs_col, ALIGN_CENTER);
+		}
+
+		if (fabs (h_err) > 0.03)
+		{
+			double tx = cx + clampd (tan (clampd (h_err, -1.05, 1.05)) * bc->focal,
+					-(double)(w * 0.42), (double)(w * 0.42));
+			double d_pip = (double)RES_SCALE (2);
+			SetContextForeGroundColor (fs->mode == ORBITAL_MODE_RETRO_BRAKE
+					? BUILD_COLOR_RGBA (0xFF, 0xB8, 0x38, 0xFF)
+					: BUILD_COLOR_RGBA (0x90, 0xFF, 0xC8, 0xFF));
+			drawViewportLine (tx - d_pip, cy - d_pip, tx + d_pip, cy + d_pip, thin);
+			drawViewportLine (tx + d_pip, cy - d_pip, tx - d_pip, cy + d_pip, thin);
+		}
+	}
+
+	/* 3. Off-Screen Target Directional Edge Indicator */
+	{
+		double tgt_x, tgt_y;
+		char tlabel[48];
+		if (getSelectedTargetPosAndLabel (&tgt_x, &tgt_y, tlabel, sizeof (tlabel)))
+		{
+			double sx, sy, pz;
+			BOOLEAN on_screen = (BOOLEAN)(bridgeProjectWorld (bc, tgt_x, tgt_y, 0.0, &sx, &sy, &pz)
+					&& sx >= 8.0 && sx <= (double)(w - 8)
+					&& sy >= 14.0 && sy <= (double)(h - 22));
+			if (!on_screen)
+			{
+				double bear = atan2 (tgt_y - fs->y, tgt_x - fs->x);
+				double d_ang = Orbital_WrapAngle (bear - fs->heading);
+				double d_world = hypot (tgt_x - fs->x, tgt_y - fs->y);
+				char ebuf[64];
+				int ey = (int)cy;
+				if (d_ang < 0.0)
+				{
+					snprintf (ebuf, sizeof (ebuf), "<< %s (%.0f)", tlabel, d_world);
+					drawSmallText (RES_SCALE (6), ey, ebuf, BRIGHT_GREEN_COLOR, ALIGN_LEFT);
+				}
+				else
+				{
+					snprintf (ebuf, sizeof (ebuf), "%s (%.0f) >>", tlabel, d_world);
+					drawSmallText (w - RES_SCALE (6), ey, ebuf, BRIGHT_GREEN_COLOR, ALIGN_RIGHT);
+				}
+			}
+		}
+	}
+
+	/* 4. Top Canopy Heading Compass Tape (0..359 deg + Target Bearing Notch) */
+	{
+		int tape_y = RES_SCALE (9);
+		int tape_half = RES_SCALE (54);
+		int tape_x0 = (w >> 1) - tape_half;
+		int tape_x1 = (w >> 1) + tape_half;
+		double h_deg = fmod (fs->heading * (180.0 / M_PI) + 450.0, 360.0);
+		int base_tick = ((int)floor (h_deg / 15.0)) * 15;
+		int k;
+
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x08, 0x12, 0x1E, 0xB8));
+		{
+			RECT tb = { { (COORD)(tape_x0 - RES_SCALE (4)), (COORD)RES_SCALE (2) },
+					{ (COORD)(tape_half * 2 + RES_SCALE (8)), (COORD)RES_SCALE (11) } };
+			DrawFilledRectangle (&tb);
+		}
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x28, 0x60, 0x80, 0xFF));
+		drawViewportLine (tape_x0, tape_y, tape_x1, tape_y, thin);
+
+		for (k = -4; k <= 4; ++k)
+		{
+			int deg = (base_tick + k * 15 + 360) % 360;
+			double diff = (double)(base_tick + k * 15) - h_deg;
+			double tx = (double)(w >> 1) + diff * ((double)tape_half / 60.0);
+			if (tx >= (double)tape_x0 && tx <= (double)tape_x1)
+			{
+				int tick_h = ((deg % 45) == 0) ? RES_SCALE (3) : RES_SCALE (2);
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x58, 0xA8, 0xCC, 0xFF));
+				drawViewportLine (tx, tape_y - tick_h, tx, tape_y, thin);
+				if ((deg % 90) == 0)
+				{
+					const char *card = (deg == 0) ? "N" : ((deg == 90) ? "E" : ((deg == 180) ? "S" : "W"));
+					drawSmallText ((int)tx, tape_y - RES_SCALE (3), card,
+							BUILD_COLOR_RGBA (0x90, 0xE0, 0xFF, 0xFF), ALIGN_CENTER);
+				}
+			}
+		}
+
+		/* Selected target bearing notch on compass tape */
+		{
+			double tgt_x, tgt_y;
+			if (getSelectedTargetPosAndLabel (&tgt_x, &tgt_y, NULL, 0))
+			{
+				double bear = atan2 (tgt_y - fs->y, tgt_x - fs->x);
+				double d_deg = Orbital_WrapAngle (bear - fs->heading) * (180.0 / M_PI);
+				double tx = (double)(w >> 1) + clampd (d_deg, -60.0, 60.0) * ((double)tape_half / 60.0);
+				SetContextForeGroundColor (BRIGHT_GREEN_COLOR);
+				drawViewportLine (tx, tape_y, tx - RES_SCALE (2), tape_y + RES_SCALE (3), thin);
+				drawViewportLine (tx, tape_y, tx + RES_SCALE (2), tape_y + RES_SCALE (3), thin);
+			}
+		}
+
+		/* Center lubber triangle */
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xD8, 0x58, 0xFF));
+		drawViewportLine ((w >> 1), tape_y, (w >> 1) - RES_SCALE (2), tape_y + RES_SCALE (3), thin);
+		drawViewportLine ((w >> 1), tape_y, (w >> 1) + RES_SCALE (2), tape_y + RES_SCALE (3), thin);
+	}
+
+	/* 5. Subtle Precursor Bridge Canopy Struts & Sleek Single-Row Bottom Flight Console */
+	{
+		int strut_x = RES_SCALE (24);
+		int strut_top = RES_SCALE (14);
+		int console_h = RES_SCALE (15);
+		int console_y = h - console_h;
+		int text_y = console_y + RES_SCALE (11);
+		RECT bar = { { 0, (COORD)console_y }, { (COORD)w, (COORD)console_h } };
+
+		/* Angled Precursor canopy corner frame lines */
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x1C, 0x34, 0x48, 0xFF));
+		drawViewportLine (0, strut_top, strut_x, 0, med);
+		drawViewportLine (w - 1, strut_top, w - 1 - strut_x, 0, med);
+		drawViewportLine (0, console_y - RES_SCALE (18), RES_SCALE (14), console_y, med);
+		drawViewportLine (w - 1, console_y - RES_SCALE (18), w - 1 - RES_SCALE (14), console_y, med);
+
+		/* Translucent console deck at very bottom */
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x06, 0x0E, 0x18, 0xDC));
+		DrawFilledRectangle (&bar);
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x2E, 0x6A, 0x90, 0xFF));
+		drawViewportLine (0, console_y, w - 1, console_y, thin);
+
+		/* Sleek golden-amber Dedicated Solar Scoop deploy / active / retract bar */
+		if (fs->scoop_deploy_state != ORBITAL_SCOOP_STOWED)
+		{
+			double f = solarScoopDeployFrac (fs);
+			int sw = RES_SCALE (120);
+			int sh = RES_SCALE (3);
+			int sx0 = (w - sw) >> 1;
+			int sy0 = console_y - sh - RES_SCALE (2);
+			int fill_w = (int)floor ((double)sw * f + 0.5);
+			RECT sbg = { { (COORD)sx0, (COORD)sy0 }, { (COORD)sw, (COORD)sh } };
+
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x14, 0x1C, 0x26, 0xD0));
+			DrawFilledRectangle (&sbg);
+			if (fill_w > 0)
+			{
+				RECT sfg = { { (COORD)sx0, (COORD)sy0 }, { (COORD)fill_w, (COORD)sh } };
+				if (fs->scoop_deploy_state == ORBITAL_SCOOP_DEPLOYED)
+				{
+					double pulse = 0.5 + 0.5 * sin ((double)OrbitalView.frame_tick * 0.25);
+					BYTE g_ch = (BYTE)(0xD0 + (int)(0x28 * pulse));
+					BYTE b_ch = (BYTE)(0x48 + (int)(0x38 * pulse));
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, g_ch, b_ch, 0xFF));
+				}
+				else
+				{
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xC4, 0x44, 0xFF));
+				}
+				DrawFilledRectangle (&sfg);
+			}
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0xFF, 0xDC, 0x68, 0xC0));
+			drawViewportLine (sx0, sy0, sx0 + sw, sy0, thin);
+			drawViewportLine (sx0, sy0 + sh, sx0 + sw, sy0 + sh, thin);
+		}
+
+		/* Throttle / Retro Engine Gauge Bar on Bottom Console */
+		{
+			int gx = RES_SCALE (4);
+			int gy = console_y + RES_SCALE (6);
+			int gw = RES_SCALE (44);
+			int gh = RES_SCALE (4);
+			int fill_w = (int)floor ((double)gw * clampd (fs->throttle, 0.0, 1.0) + 0.5);
+			RECT gbg = { { (COORD)gx, (COORD)gy }, { (COORD)gw, (COORD)gh } };
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x10, 0x20, 0x30, 0xFF));
+			DrawFilledRectangle (&gbg);
+			if (fill_w > 0)
+			{
+				RECT gfg = { { (COORD)gx, (COORD)gy }, { (COORD)fill_w, (COORD)gh } };
+				SetContextForeGroundColor (fs->mode == ORBITAL_MODE_RETRO_BRAKE
+						? BUILD_COLOR_RGBA (0xFF, 0xB8, 0x38, 0xFF)
+						: BUILD_COLOR_RGBA (0xFF, 0x70, 0x28, 0xFF));
+				DrawFilledRectangle (&gfg);
+			}
+			else if (fs->retro_rcs_firing)
+			{
+				RECT gfg = { { (COORD)gx, (COORD)gy }, { (COORD)(gw / 3), (COORD)gh } };
+				SetContextForeGroundColor (BUILD_COLOR_RGBA (0x58, 0xE8, 0xFF, 0xFF));
+				DrawFilledRectangle (&gfg);
+			}
+			SetContextForeGroundColor (BUILD_COLOR_RGBA (0x38, 0x78, 0x9C, 0xFF));
+			drawViewportLine (gx, gy, gx + gw, gy, thin);
+			drawViewportLine (gx, gy + gh, gx + gw, gy + gh, thin);
+
+			/* RCS Left / Right indicator pips */
+			{
+				int rx_l = gx + gw + RES_SCALE (6);
+				int rx_r = rx_l + RES_SCALE (10);
+				drawSmallText (rx_l, text_y, "L",
+						(fs->rcs_cmd > 0) ? BUILD_COLOR_RGBA (0x60, 0xF0, 0xFF, 0xFF)
+						: BUILD_COLOR_RGBA (0x2A, 0x48, 0x5C, 0xFF), ALIGN_LEFT);
+				drawSmallText (rx_r, text_y, "R",
+						(fs->rcs_cmd < 0) ? BUILD_COLOR_RGBA (0x60, 0xF0, 0xFF, 0xFF)
+						: BUILD_COLOR_RGBA (0x2A, 0x48, 0x5C, 0xFF), ALIGN_LEFT);
+			}
+		}
+
+		/* Single-row bottom-right console status (zero vertical overlap) */
+		{
+			char rbuf[48];
+			if (fabs (OrbitalView.zoom_mod - 1.0) > 0.02)
+			{
+				snprintf (rbuf, sizeof (rbuf), "OPTICS %.1fx [0]  BRIDGE [V]",
+						OrbitalView.zoom_mod);
+				drawSmallText (w - RES_SCALE (4), text_y, rbuf,
+						BUILD_COLOR_RGBA (0x78, 0xC8, 0xF0, 0xFF), ALIGN_RIGHT);
+			}
+			else
+			{
+				drawSmallText (w - RES_SCALE (4), text_y,
+						"[-/=] OPTICS  BRIDGE [V]",
+						BUILD_COLOR_RGBA (0x60, 0xB8, 0xD8, 0xFF), ALIGN_RIGHT);
+			}
+		}
+	}
+}
+
+static int
+pickBridgeBodyAtScreenPos (int mx, int my)
+{
+	BRIDGE_CAM bc;
+	int i, best = ORBITAL_TARGET_NONE;
+	double best_d = (double)RES_SCALE (20);
+
+	setupBridgeCamera (&bc);
+	for (i = 0; i < OrbitalSys.num_bodies; ++i)
+	{
+		double sx, sy, pz, sr, hit_r, d;
+		if (!bridgeProjectWorld (&bc, OrbitalSys.bodies[i].x,
+				OrbitalSys.bodies[i].y, 0.0, &sx, &sy, &pz))
+			continue;
+		sr = (OrbitalSys.bodies[i].surf_radius / pz) * bc.focal;
+		hit_r = (sr > (double)RES_SCALE (14)) ? sr : (double)RES_SCALE (14);
+		d = hypot ((double)mx - sx, (double)my - sy);
+		if (d <= hit_r && d < best_d)
+		{
+			best_d = d;
+			best = i;
+		}
+	}
+	return best;
+}
+
 void
 OrbitalView_DrawFrame (void)
 {
@@ -2190,28 +4302,69 @@ OrbitalView_DrawFrame (void)
 
 	OrbitalView.frame_tick++;
 
-	/* Smooth logarithmic dynamic zoom + orbit-framing camera center */
+	/* Smooth logarithmic dynamic zoom + zero-lag velocity-fed camera tracking */
 	{
 		double desired_zoom, target_cx, target_cy;
+		double ease = (fabs (OrbitalView.zoom_mod - 1.0) > 0.01) ? 0.18 : 0.075;
+		double target_roll = clampd (-OrbitalSys.flagship.ang_vel * 0.042, -0.16, 0.16);
+		double cam_alpha = 0.22;
 		computeDesiredCamera (&desired_zoom, &target_cx, &target_cy);
-		if (OrbitalView.cam_zoom < 0.005)
+		if (OrbitalView.cam_zoom < 0.0005)
 			OrbitalView.cam_zoom = desired_zoom;
 		else
-			OrbitalView.cam_zoom *= pow (desired_zoom / OrbitalView.cam_zoom, 0.075);
-		OrbitalView.cam_x += (target_cx - OrbitalView.cam_x) * 0.22;
-		OrbitalView.cam_y += (target_cy - OrbitalView.cam_y) * 0.22;
+			OrbitalView.cam_zoom *= pow (desired_zoom / OrbitalView.cam_zoom, ease);
+
+		/* Feed ship displacement forward so high speed or extreme close-up zoom
+		 * NEVER causes the Flagship to lag off the edge of the viewport! */
+		if (OrbitalView.cam_zoom >= 0.009)
+		{
+			OrbitalView.cam_x += OrbitalSys.flagship.vx * (1.0 / 30.0);
+			OrbitalView.cam_y += OrbitalSys.flagship.vy * (1.0 / 30.0);
+		}
+		if (OrbitalView.cam_zoom > ORBITAL_ZOOM_MAX_SD)
+		{
+			double t_lock = clampd ((OrbitalView.cam_zoom - ORBITAL_ZOOM_MAX_SD) / 1.2, 0.0, 1.0);
+			cam_alpha = 0.22 + 0.78 * t_lock;
+		}
+		OrbitalView.cam_x += (target_cx - OrbitalView.cam_x) * cam_alpha;
+		OrbitalView.cam_y += (target_cy - OrbitalView.cam_y) * cam_alpha;
+		OrbitalView.bridge_roll += (target_roll - OrbitalView.bridge_roll) * 0.14;
 	}
 
 	updateMinimapAutoZoom ();
 
+	/* Scale manual turning sensitivity smoothly when zoomed into Bridge telephoto optics */
+	if (OrbitalView.bridge_view && OrbitalView.zoom_mod > 1.0)
+	{
+		double opt_sc = clampd (pow (OrbitalView.zoom_mod, 0.42), 1.0, 3.60);
+		OrbitalSys.manual_turn_optics_scale = opt_sc;
+	}
+	else
+	{
+		OrbitalSys.manual_turn_optics_scale = 1.0;
+	}
+
 	BatchGraphics ();
-	drawParallaxStars ();
-	drawWorldBodies ();
-	drawTrajectoryAndGuideline ();
-	drawAlienVessels ();
-	drawVectorFlagship ();
-	drawMinimap ();
-	drawHud ();
+	if (OrbitalView.bridge_view)
+	{
+		BRIDGE_CAM bc;
+		setupBridgeCamera (&bc);
+		drawBridgeStarfield (&bc);
+		drawBridgeWorldAndPaths (&bc);
+		drawBridgeCanopyHud (&bc);
+		drawMinimap ();
+		drawHud ();
+	}
+	else
+	{
+		drawParallaxStars ();
+		drawWorldBodies ();
+		drawTrajectoryAndGuideline ();
+		drawAlienVessels ();
+		drawVectorFlagship ();
+		drawMinimap ();
+		drawHud ();
+	}
 	UnbatchGraphics ();
 }
 
@@ -2260,21 +4413,28 @@ OrbitalView_HandleMouse (void)
 		double pick_r = OrbitalView.map_radius * 0.14;
 		mapMinimapToWorld (&map_rect, pt.x, pt.y, &wx, &wy);
 		picked = Orbital_FindBodyAtWorldPos (wx, wy, pick_r);
-		if (picked < 1 && hypot (wx, wy) > ORBITAL_SYSTEM_RADIUS * 0.80)
+		if (picked < 0 && hypot (wx, wy) > ORBITAL_SYSTEM_RADIUS * 0.80)
 			clicked_rim = TRUE;
 	}
 	else if (!OrbitalView.full_map_open)
 	{
-		double wx, wy;
-		double pick_r = (double)RES_SCALE (18) / OrbitalView_PixelsPerOU ();
-		if (pick_r < 75.0)
-			pick_r = 75.0;
-		OrbitalView_ScreenToWorld (pt.x, pt.y, &wx, &wy);
-		picked = Orbital_FindBodyAtWorldPos (wx, wy, pick_r);
+		if (OrbitalView.bridge_view)
+		{
+			picked = pickBridgeBodyAtScreenPos (pt.x, pt.y);
+		}
+		else
+		{
+			double wx, wy;
+			double pick_r = (double)RES_SCALE (18) / OrbitalView_PixelsPerOU ();
+			if (pick_r < 75.0)
+				pick_r = 75.0;
+			OrbitalView_ScreenToWorld (pt.x, pt.y, &wx, &wy);
+			picked = Orbital_FindBodyAtWorldPos (wx, wy, pick_r);
+		}
 	}
 
 	hovered_body = picked;
-	UQM_SetCursor (picked >= 1 ? CURSOR_CROSSHAIR_HILITE : CURSOR_CROSSHAIR);
+	UQM_SetCursor (picked >= 0 ? CURSOR_CROSSHAIR_HILITE : CURSOR_CROSSHAIR);
 
 	if (right_edge)
 	{
@@ -2284,7 +4444,7 @@ OrbitalView_HandleMouse (void)
 
 	if (left_edge)
 	{
-		if (picked >= 1)
+		if (picked >= 0)
 		{
 			Orbital_SetTarget (picked, TRUE);
 		}

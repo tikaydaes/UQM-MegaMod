@@ -584,6 +584,13 @@ CalcLightDirection (POINT loc)
 	POINT3 light;
 	// lrad is the distance from the sun to the planet
 	const double lrad = sqrt ((loc.x * loc.x + loc.y * loc.y));
+	if (lrad < 1e-6)
+	{
+		light.x = 0.0;
+		light.y = 0.0;
+		light.z = 1.0;
+		return light;
+	}
 	// light is the sun's position.  the z-coordinate is whatever
 	// looks good
 	light.x = -loc.x;
@@ -596,7 +603,7 @@ CalcLightDirection (POINT loc)
 // GenerateSphereMask builds a shadow map for the rotating planet
 //  loc indicates the planet's position relative to the sun
 static void
-GenerateSphereMask (POINT loc, COUNT radius)
+GenerateSphereMask (POINT loc, COUNT radius, BOOLEAN neutral_light)
 {
 	POINT pt;
 	POINT3 light;
@@ -628,11 +635,20 @@ GenerateSphereMask (POINT loc, COUNT radius)
 				norm.z = (sqrt (radius_2 - x_2) * sqrt (radius_2 - y_2)) /
 						radius;
 				P3norm (&norm, &norm);
-				// diffuse component is norm dot light
-				diff = P3dot (&norm, &light);
-				// negative diffuse is bad
-				if (diff < 0)
-					diff = 0.0;
+				if (neutral_light)
+				{
+					/* Symmetric spherical limb shading for Orbital Mode:
+					 * dynamic 3D Sun terminator & phases are rendered live per frame! */
+					diff = 0.68 + 0.32 * norm.z;
+				}
+				else
+				{
+					// diffuse component is norm dot light
+					diff = P3dot (&norm, &light);
+					// negative diffuse is bad
+					if (diff < 0)
+						diff = 0.0;
+				}
 #if 0
 				// Specular is not used in practice and is left here
 				//  if someone decides to use it later for some reason.
@@ -3233,10 +3249,18 @@ GeneratePlanetSurface (PLANET_DESC *pPlanetDesc, FRAME SurfDefFrame,
 		loc = pSolarSysState->pOrbitalDesc->pPrevDesc->location;
 	}
 	
+	/* In Orbital Mechanics IP mode, orbital_view.c renders real-time 3D Sun
+	 * terminator shadows & phases every frame, so keep base sphere/ring textures neutral! */
+	if (optOrbitalMechanics && ForIP)
+	{
+		loc.x = 0;
+		loc.y = 0;
+	}
+
 	// Rotating planet sphere initialization
 	if (!(useDosSpheres || use3DOSpheres) || ForIP)
 	{
-		GenerateSphereMask (loc, radius);
+		GenerateSphereMask (loc, radius, (BOOLEAN)(optOrbitalMechanics && ForIP));
 		CreateSphereTiltMap (PlanetInfo->AxialTilt, height, radius);
 	}
 	else if (useDosSpheres || use3DOSpheres)
