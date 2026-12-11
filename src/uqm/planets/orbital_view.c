@@ -457,10 +457,28 @@ drawClippedLine (double ax, double ay, double bx, double by,
 }
 
 static void
+getActiveViewportSize (int *out_w, int *out_h)
+{
+	RECT clip;
+	if (GetContextClipRect (&clip) && clip.extent.width > 0 && clip.extent.height > 0)
+	{
+		*out_w = (int)clip.extent.width;
+		*out_h = (int)clip.extent.height;
+	}
+	else
+	{
+		*out_w = SIS_SCREEN_WIDTH;
+		*out_h = SIS_SCREEN_HEIGHT;
+	}
+}
+
+static void
 drawViewportLine (double ax, double ay, double bx, double by, BYTE thickness)
 {
+	int vw, vh;
+	getActiveViewportSize (&vw, &vh);
 	drawClippedLine (ax, ay, bx, by,
-			0, 0, SIS_SCREEN_WIDTH - 1, SIS_SCREEN_HEIGHT - 1, thickness);
+			0, 0, vw - 1, vh - 1, thickness);
 }
 
 /* Liang-Barsky clipped, integer-indexed dashed segment drawer:
@@ -817,12 +835,16 @@ drawDirectionalShadowAndEclipse (const ORBITAL_BODY *b,
 		double sun_lx, double sun_ly, double sun_lz,
 		BOOLEAN is_bridge, double cam_rx, double cam_ry)
 {
-	int w = SIS_SCREEN_WIDTH - 1;
-	int h = SIS_SCREEN_HEIGHT - 1;
+	int vw, vh;
+	int w, h;
 	int iy_start, iy_end, iy;
 	int step_y = (r_px > 120.0) ? 4 : ((r_px > 48.0) ? 2 : 1);
 	double l_mag = sqrt (sun_lx * sun_lx + sun_ly * sun_ly + sun_lz * sun_lz);
 	double p2;
+
+	getActiveViewportSize (&vw, &vh);
+	w = vw - 1;
+	h = vh - 1;
 
 	/* Optional lunar eclipse geometry if this body is a moon */
 	BOOLEAN check_eclipse = FALSE;
@@ -2011,8 +2033,7 @@ drawTrajectoryAndGuideline (void)
 static void
 uqmFvFillPoly (void *ctx, const FV_Pt *pts, int count, FV_Color col)
 {
-	int w = SIS_SCREEN_WIDTH;
-	int h = SIS_SCREEN_HEIGHT;
+	int w, h;
 	double min_y = 1e9, max_y = -1e9;
 	double xs[64];
 	int i, y, yi0, yi1;
@@ -2020,6 +2041,7 @@ uqmFvFillPoly (void *ctx, const FV_Pt *pts, int count, FV_Color col)
 	(void)ctx;
 	if (count < 3)
 		return;
+	getActiveViewportSize (&w, &h);
 
 	for (i = 0; i < count; ++i)
 	{
@@ -2100,10 +2122,11 @@ uqmFvStrokeLine (void *ctx, double x0, double y0, double x1, double y1,
 static void
 uqmFvFillCircle (void *ctx, double cx, double cy, double radius, FV_Color col)
 {
+	int vw, vh;
 	(void)ctx;
+	getActiveViewportSize (&vw, &vh);
 	SetContextForeGroundColor (BUILD_COLOR_RGBA (col.r, col.g, col.b, col.a));
-	drawClippedDisc (cx, cy, radius, 0, 0,
-			SIS_SCREEN_WIDTH - 1, SIS_SCREEN_HEIGHT - 1);
+	drawClippedDisc (cx, cy, radius, 0, 0, vw - 1, vh - 1);
 }
 
 static uint8_t
@@ -3174,8 +3197,8 @@ drawHud (void)
 
 typedef struct
 {
-	double fx, fy;       /* Forward unit vector (along flagship heading) */
-	double rx, ry;       /* Right unit vector (90 deg CW in screen plane) */
+	double fx, fy;       /* Forward unit vector (along camera look direction) */
+	double rx, ry;       /* Right unit vector (screen +X direction) */
 	double cam_x, cam_y; /* World position of bridge camera */
 	double cam_elev;     /* Elevation above the ecliptic plane (OU) */
 	double cos_p, sin_p; /* Gentle downward pitch angle */
@@ -3183,7 +3206,38 @@ typedef struct
 	double focal;        /* Perspective focal length (pixels) */
 	double cx, cy;       /* Horizon vanishing point (pixels) */
 	double near_z;       /* Near clip plane (OU) */
+	double look_heading; /* World yaw angle this camera looks toward */
+	int view_w, view_h;  /* Active viewport dimensions (pixels) */
+	BOOLEAN is_rear;     /* TRUE for compact aft rear-view deck monitor */
+	BOOLEAN mirror_x;    /* TRUE for horizontal mirror orientation (port=left) */
 } BRIDGE_CAM;
+
+static void
+getBridgeRearViewRect (RECT *r)
+{
+	int w = SIS_SCREEN_WIDTH;
+	int h = SIS_SCREEN_HEIGHT;
+	int rv_w = (w * 58) / 100;
+	int rv_y1 = h - RES_SCALE (38);
+	int min_y0 = (int)(h * 0.56);
+	int rv_h = (h * 24) / 100;
+	int rv_y0 = rv_y1 - rv_h;
+
+	if (rv_y0 < min_y0)
+	{
+		rv_y0 = min_y0;
+		rv_h = rv_y1 - rv_y0;
+	}
+	if (rv_h < RES_SCALE (24))
+	{
+		rv_h = RES_SCALE (24);
+		rv_y0 = rv_y1 - rv_h;
+	}
+	r->corner.x = (COORD)((w - rv_w) >> 1);
+	r->corner.y = (COORD)rv_y0;
+	r->extent.width = (COORD)rv_w;
+	r->extent.height = (COORD)rv_h;
+}
 
 static void
 setupBridgeCamera (BRIDGE_CAM *bc)
@@ -3243,6 +3297,50 @@ setupBridgeCamera (BRIDGE_CAM *bc)
 	bc->cx = w * 0.5;
 	bc->cy = h * 0.435;
 	bc->near_z = 5.0;
+	bc->look_heading = fs->heading;
+	bc->view_w = SIS_SCREEN_WIDTH;
+	bc->view_h = SIS_SCREEN_HEIGHT;
+	bc->is_rear = FALSE;
+	bc->mirror_x = FALSE;
+}
+
+static void
+setupBridgeRearCamera (BRIDGE_CAM *rc, const BRIDGE_CAM *fwd_bc, int rv_w, int rv_h)
+{
+	double rear_zoom = 1.0;
+
+	if (OrbitalView.zoom_mod > 1e-6)
+	{
+		double z = pow (OrbitalView.zoom_mod, 0.42);
+		rear_zoom = 1.0 + (z - 1.0) * 0.25;
+		if (rear_zoom < 0.85) rear_zoom = 0.85;
+		if (rear_zoom > 1.50) rear_zoom = 1.50;
+	}
+
+	/* Mirrored aft camera: looking 180 deg behind ship with port on left &
+	 * starboard on right so steering left/right shifts the prograde marker
+	 * left/right naturally during flip-and-burn deceleration. */
+	rc->fx = -fwd_bc->fx;
+	rc->fy = -fwd_bc->fy;
+	rc->rx = fwd_bc->rx;
+	rc->ry = fwd_bc->ry;
+	rc->cam_x = fwd_bc->cam_x;
+	rc->cam_y = fwd_bc->cam_y;
+	rc->cam_elev = fwd_bc->cam_elev;
+	rc->cos_p = fwd_bc->cos_p;
+	rc->sin_p = fwd_bc->sin_p;
+	rc->cos_r = fwd_bc->cos_r;
+	rc->sin_r = fwd_bc->sin_r;
+	/* Wide ~91 deg aft situational FOV */
+	rc->focal = ((double)rv_w * 0.5 / 1.02) * rear_zoom;
+	rc->cx = (double)rv_w * 0.5;
+	rc->cy = (double)rv_h * 0.46;
+	rc->near_z = 5.0;
+	rc->look_heading = Orbital_WrapAngle (OrbitalSys.flagship.heading + M_PI);
+	rc->view_w = rv_w;
+	rc->view_h = rv_h;
+	rc->is_rear = TRUE;
+	rc->mirror_x = TRUE;
 }
 
 static void
@@ -3354,27 +3452,32 @@ drawBridgeCircle3D (const BRIDGE_CAM *bc, double cx, double cy, double r,
 static void
 drawBridgeStarfield (const BRIDGE_CAM *bc)
 {
-	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
-	int w = SIS_SCREEN_WIDTH;
-	int h = SIS_SCREEN_HEIGHT;
+	int w = bc->view_w;
+	int h = bc->view_h;
+	int num_stars = bc->is_rear ? 96 : 180;
 	RECT bg = { { 0, 0 }, { (COORD)w, (COORD)h } };
 	int i;
 
-	SetContextForeGroundColor (BUILD_COLOR_RGBA (0x02, 0x04, 0x0A, 0xFF));
+	SetContextForeGroundColor (bc->is_rear
+			? BUILD_COLOR_RGBA (0x03, 0x09, 0x13, 0xF0)
+			: BUILD_COLOR_RGBA (0x02, 0x04, 0x0A, 0xFF));
 	DrawFilledRectangle (&bg);
 
-	/* 180 deterministic stars distributed across the full 360-degree celestial dome */
-	for (i = 0; i < 180; ++i)
+	/* Deterministic stars distributed across the full 360-degree celestial dome */
+	for (i = 0; i < num_stars; ++i)
 	{
 		unsigned int h1 = (unsigned int)(i * 2654435761u + 137u);
 		unsigned int h2 = (unsigned int)(i * 2246822519u + 911u);
 		double az = ((double)(h1 & 0xFFFF) / 65536.0) * (2.0 * M_PI);
 		double el = (((double)(h2 & 0xFFFF) / 65536.0) - 0.5) * 1.45;
-		double d_az = Orbital_WrapAngle (az - fs->heading);
+		double d_az = Orbital_WrapAngle (az - bc->look_heading);
 		double fwd = cos (el) * cos (d_az);
 		double right = cos (el) * sin (d_az);
 		double down = -sin (el);
 		double px, py, pz, sx, sy;
+
+		if (bc->mirror_x)
+			right = -right;
 
 		if (fwd <= 0.12)
 			continue;
@@ -3420,10 +3523,10 @@ static void
 drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 {
 	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
-	int w = SIS_SCREEN_WIDTH - 1;
-	int h = SIS_SCREEN_HEIGHT - 1;
+	int w = bc->view_w - 1;
+	int h = bc->view_h - 1;
 	BYTE thin = 1;
-	BYTE traj_w = (BYTE)(IS_HD ? 2 : 1);
+	BYTE traj_w = (BYTE)((IS_HD && !bc->is_rear) ? 2 : 1);
 	int order[ORBITAL_MAX_BODIES];
 	double depth[ORBITAL_MAX_BODIES];
 	int i, j, n_vis = 0;
@@ -3440,14 +3543,17 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 		p = &OrbitalSys.bodies[b->parent_index];
 		dist_to_parent = hypot (fs->x - p->x, fs->y - p->y);
 		if (b->kind == ORBITAL_BODY_MOON
-				&& dist_to_parent > 2600.0
+				&& dist_to_parent > (bc->is_rear ? 1400.0 : 2600.0)
 				&& OrbitalSys.selected_target != i
 				&& hovered_body != i)
 			continue;
 
 		SetContextForeGroundColor (b->orbit_color);
 		drawBridgeCircle3D (bc, p->x, p->y, b->orbit_dist,
-				(b->kind == ORBITAL_BODY_MOON) ? 36 : 72, TRUE, thin);
+				(b->kind == ORBITAL_BODY_MOON)
+					? (bc->is_rear ? 24 : 36)
+					: (bc->is_rear ? 48 : 72),
+				TRUE, thin);
 	}
 
 	/* 1b. Locked Stable Orbit Ring (drawn unconditionally so it remains visible
@@ -3513,7 +3619,7 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 				drawViewportLine (tx1, ty1, tx2, ty2, thin);
 				drawViewportLine (tx2, ty2, tx0, ty0, thin);
 				show_label = (BOOLEAN)(is_llocked || is_selected
-						|| (is_close && sy < (double)(SIS_SCREEN_HEIGHT - RES_SCALE (24))));
+						|| (!bc->is_rear && is_close && sy < (double)(bc->view_h - RES_SCALE (24))));
 			}
 			else
 			{
@@ -3530,7 +3636,7 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 				drawViewportLine (sx, sy + dm, sx - dm, sy, thin);
 				drawViewportLine (sx - dm, sy, sx, sy - dm, thin);
 				show_label = (BOOLEAN)(is_llocked || is_selected
-						|| (pz < 1400.0 && sy < (double)(SIS_SCREEN_HEIGHT - RES_SCALE (24))));
+						|| (!bc->is_rear && pz < 1400.0 && sy < (double)(bc->view_h - RES_SCALE (24))));
 			}
 
 			if (is_selected)
@@ -3554,7 +3660,10 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 			if (show_label)
 			{
 				char ltag[64];
-				int max_label_y = SIS_SCREEN_HEIGHT - RES_SCALE (32) - 1;
+				int max_label_y = bc->is_rear
+						? (bc->view_h - RES_SCALE (4))
+						: (bc->view_h - RES_SCALE (32) - 1);
+				int min_label_y = bc->is_rear ? RES_SCALE (13) : RES_SCALE (22);
 				int label_y = (int)sy + (is_selected
 						? ((int)ceil (marker_r) + RES_SCALE (11))
 						: RES_SCALE (9));
@@ -3565,8 +3674,8 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 
 				if (label_y > max_label_y)
 					label_y = max_label_y;
-				if (label_y < RES_SCALE (22))
-					label_y = RES_SCALE (22);
+				if (label_y < min_label_y)
+					label_y = min_label_y;
 
 				if (is_selected)
 				{
@@ -3699,11 +3808,14 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 				double fwd_l = sw_x * ux + sw_y * uy;
 				double right_l = sw_x * (-uy) + sw_y * ux;
 				double cy_l = -fwd_l * sin_a;
-				double sun_lx = right_l * bc->cos_r - cy_l * bc->sin_r;
-				double sun_ly = right_l * bc->sin_r + cy_l * bc->cos_r;
-				double sun_lz = -fwd_l * cos_a;
+				double sun_lx, sun_ly, sun_lz;
 				double orbit_yaw = atan2 (bc->cam_y - b->y, bc->cam_x - b->x);
 				double elev_pitch = atan2 (bc->cam_elev, (h_len > 10.0) ? h_len : 10.0);
+				if (bc->mirror_x)
+					right_l = -right_l;
+				sun_lx = right_l * bc->cos_r - cy_l * bc->sin_r;
+				sun_ly = right_l * bc->sin_r + cy_l * bc->cos_r;
+				sun_lz = -fwd_l * cos_a;
 				if (elev_pitch > 0.45) elev_pitch = 0.45;
 				drawVectorStarbase (b, bx, by, draw_sr * 0.92,
 						(BOOLEAN)(b->desc_copy.data_index == DESTROYED_STARBASE),
@@ -3742,9 +3854,14 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 			double fwd_l = sw_x * ux + sw_y * uy;
 			double right_l = sw_x * (-uy) + sw_y * ux;
 			double cy_l = -fwd_l * sin_a;
-			double sun_lx = right_l * bc->cos_r - cy_l * bc->sin_r;
-			double sun_ly = right_l * bc->sin_r + cy_l * bc->cos_r;
-			double sun_lz = -fwd_l * cos_a;
+			double sun_lx, sun_ly, sun_lz;
+			double cam_rx = bc->mirror_x ? uy : -uy;
+			double cam_ry = bc->mirror_x ? -ux : ux;
+			if (bc->mirror_x)
+				right_l = -right_l;
+			sun_lx = right_l * bc->cos_r - cy_l * bc->sin_r;
+			sun_ly = right_l * bc->sin_r + cy_l * bc->cos_r;
+			sun_lz = -fwd_l * cos_a;
 
 			if (sphere && sr >= (double)RES_SCALE (3))
 			{
@@ -3755,7 +3872,7 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 					drawn_r = sr;
 				if (drawn_r >= (double)RES_SCALE (4))
 					drawDirectionalShadowAndEclipse (b, bx, by, drawn_r, scale_at_b,
-							sun_lx, sun_ly, sun_lz, TRUE, -uy, ux);
+							sun_lx, sun_ly, sun_lz, TRUE, cam_rx, cam_ry);
 				if (overlay && sfr.extent.width > 0)
 				{
 					RECT ofr;
@@ -3773,7 +3890,7 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 				drawClippedDisc ((double)bx, (double)by, drawn_r, 0, 0, w, h);
 				if (drawn_r >= (double)RES_SCALE (4))
 					drawDirectionalShadowAndEclipse (b, bx, by, drawn_r, scale_at_b,
-							sun_lx, sun_ly, sun_lz, TRUE, -uy, ux);
+							sun_lx, sun_ly, sun_lz, TRUE, cam_rx, cam_ry);
 			}
 
 			if (b->is_shielded)
@@ -3810,23 +3927,36 @@ drawBridgeWorldAndPaths (const BRIDGE_CAM *bc)
 
 		if ((b_idx == 0 && (is_selected || is_hovered || is_locked || is_assist))
 				|| (b_idx >= 1 && (is_selected || is_hovered || is_locked || is_assist
-					|| (b->kind == ORBITAL_BODY_PLANET && pz < 18000.0)
-					|| (b->kind == ORBITAL_BODY_MOON && pz < 2200.0))))
+					|| (b->kind == ORBITAL_BODY_PLANET && pz < (bc->is_rear ? 8000.0 : 18000.0))
+					|| (b->kind == ORBITAL_BODY_MOON && pz < (bc->is_rear ? 1200.0 : 2200.0)))))
 		{
 			char tag[48];
 			double d_world = hypot (fs->x - b->x, fs->y - b->y);
 			int loff = (int)sr;
 			int label_y;
-			int max_label_y = SIS_SCREEN_HEIGHT - RES_SCALE (34);
+			int min_label_y = bc->is_rear ? RES_SCALE (13) : RES_SCALE (22);
+			int max_label_y;
+			if (bc->is_rear)
+			{
+				max_label_y = bc->view_h - RES_SCALE (4);
+			}
+			else
+			{
+				RECT rv;
+				getBridgeRearViewRect (&rv);
+				max_label_y = (!OrbitalView.full_map_open)
+						? (rv.corner.y - RES_SCALE (3))
+						: (bc->view_h - RES_SCALE (34));
+			}
 			if (loff < RES_SCALE (5))
 				loff = RES_SCALE (5);
-			if (loff > RES_SCALE (52))
-				loff = RES_SCALE (52);
+			if (loff > RES_SCALE (bc->is_rear ? 22 : 52))
+				loff = RES_SCALE (bc->is_rear ? 22 : 52);
 			label_y = by + loff + RES_SCALE (9);
 			if (label_y > max_label_y)
 				label_y = max_label_y;
-			if (label_y < RES_SCALE (22))
-				label_y = RES_SCALE (22);
+			if (label_y < min_label_y)
+				label_y = min_label_y;
 			if (is_selected || is_hovered || is_assist)
 				snprintf (tag, sizeof (tag), "%s (%.0f)", b->label, d_world);
 			else
@@ -4268,23 +4398,179 @@ drawBridgeCanopyHud (const BRIDGE_CAM *bc)
 	}
 }
 
+static void
+drawBridgeRearView (const BRIDGE_CAM *fwd_bc)
+{
+	const ORBITAL_SHIP *fs = &OrbitalSys.flagship;
+	RECT rv, oldClip, subClip;
+	BOOLEAN hadClip;
+	BRIDGE_CAM rear_bc;
+	double speed = hypot (fs->vx, fs->vy);
+	double fwd_dot = (speed > 1e-6)
+			? ((fs->vx * fwd_bc->fx + fs->vy * fwd_bc->fy) / speed) : 0.0;
+	BOOLEAN retro_flight = (BOOLEAN)((speed > 12.0 && fwd_dot < -0.25)
+			|| fs->mode == ORBITAL_MODE_RETRO_BRAKE);
+	BOOLEAN decel_burning = (BOOLEAN)(retro_flight && fs->throttle > 0.05);
+	BYTE thin = 1;
+	BYTE med = (BYTE)(IS_HD ? 2 : 1);
+
+	getBridgeRearViewRect (&rv);
+	setupBridgeRearCamera (&rear_bc, fwd_bc,
+			(int)rv.extent.width, (int)rv.extent.height);
+
+	hadClip = GetContextClipRect (&oldClip);
+	subClip.corner.x = (COORD)(oldClip.corner.x + rv.corner.x);
+	subClip.corner.y = (COORD)(oldClip.corner.y + rv.corner.y);
+	subClip.extent.width = rv.extent.width;
+	subClip.extent.height = rv.extent.height;
+	SetContextClipRect (&subClip);
+
+	/* 1. Full 3D aft starfield, planets/shadows/3D Starbase, Lagrange points & trajectories */
+	drawBridgeStarfield (&rear_bc);
+	drawBridgeWorldAndPaths (&rear_bc);
+
+	/* 2. Aft center ticks & Prograde / Retrograde flight-path markers */
+	{
+		int rw = rear_bc.view_w;
+		int rh = rear_bc.view_h;
+		double rcx = rear_bc.cx;
+		double rcy = rear_bc.cy;
+		double t_in = (double)RES_SCALE (2);
+		double t_out = (double)RES_SCALE (5);
+
+		SetContextForeGroundColor (BUILD_COLOR_RGBA (0x2E, 0x70, 0x8E, 0xCC));
+		drawViewportLine (rcx - t_out, rcy, rcx - t_in, rcy, thin);
+		drawViewportLine (rcx + t_in, rcy, rcx + t_out, rcy, thin);
+		drawViewportLine (rcx, rcy - t_out * 0.7, rcx, rcy - t_in, thin);
+		drawViewportLine (rcx, rcy + t_in, rcx, rcy + t_out * 0.7, thin);
+
+		if (speed > 8.0)
+		{
+			double v_ang = atan2 (fs->vy, fs->vx);
+			double d_pro = Orbital_WrapAngle (v_ang - rear_bc.look_heading);
+			double d_ret = Orbital_WrapAngle (v_ang + M_PI - rear_bc.look_heading);
+			double mr = (double)RES_SCALE (3);
+
+			if (fabs (d_pro) < 1.15)
+			{
+				double d_sc = rear_bc.mirror_x ? -d_pro : d_pro;
+				double px = rcx + tan (d_sc) * rear_bc.focal * rear_bc.cos_r;
+				double py = rcy + tan (d_sc) * rear_bc.focal * rear_bc.sin_r;
+				if (px >= 4.0 && px <= (double)(rw - 4)
+						&& py >= 6.0 && py <= (double)(rh - 4))
+				{
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0x48, 0xFF, 0x98, 0xFF));
+					drawClippedCircle (px, py, mr, 0, 0, rw - 1, rh - 1, FALSE, thin);
+					drawViewportLine (px - mr * 1.9, py, px - mr, py, thin);
+					drawViewportLine (px + mr, py, px + mr * 1.9, py, thin);
+					drawViewportLine (px, py - mr * 1.8, px, py - mr, thin);
+				}
+			}
+
+			if (fabs (d_ret) < 1.15)
+			{
+				double d_sc = rear_bc.mirror_x ? -d_ret : d_ret;
+				double rx = rcx + tan (d_sc) * rear_bc.focal * rear_bc.cos_r;
+				double ry = rcy + tan (d_sc) * rear_bc.focal * rear_bc.sin_r;
+				if (rx >= 4.0 && rx <= (double)(rw - 4)
+						&& ry >= 6.0 && ry <= (double)(rh - 4))
+				{
+					SetContextForeGroundColor (BUILD_COLOR_RGBA (0xB8, 0x7E, 0x2C, 0xD0));
+					drawViewportLine (rx - mr * 0.85, ry - mr * 0.85,
+							rx + mr * 0.85, ry + mr * 0.85, thin);
+					drawViewportLine (rx + mr * 0.85, ry - mr * 0.85,
+							rx - mr * 0.85, ry + mr * 0.85, thin);
+				}
+			}
+		}
+
+		/* Compact header inside rear monitor */
+		drawSmallText (RES_SCALE (4), RES_SCALE (8), "REAR VIEW",
+				retro_flight
+					? BUILD_COLOR_RGBA (0xFF, 0xD4, 0x60, 0xFF)
+					: BUILD_COLOR_RGBA (0x58, 0xA8, 0xCC, 0xFF),
+				ALIGN_LEFT);
+		if (retro_flight)
+		{
+			drawSmallText (rw - RES_SCALE (4), RES_SCALE (8),
+					decel_burning ? "DECEL" : "RETRO",
+					decel_burning
+						? BUILD_COLOR_RGBA (0x48, 0xFF, 0x98, 0xFF)
+						: BUILD_COLOR_RGBA (0xFF, 0xB8, 0x38, 0xFF),
+					ALIGN_RIGHT);
+		}
+	}
+
+	SetContextClipRect (hadClip ? &oldClip : NULL);
+
+	/* 3. Cockpit Monitor Bezel & Corner Brackets */
+	{
+		int x0 = (int)rv.corner.x;
+		int y0 = (int)rv.corner.y;
+		int x1 = x0 + (int)rv.extent.width - 1;
+		int y1 = y0 + (int)rv.extent.height - 1;
+		int arm = RES_SCALE (6);
+		Color frame_col = retro_flight
+				? BUILD_COLOR_RGBA (0x98, 0x78, 0x30, 0xFF)
+				: BUILD_COLOR_RGBA (0x24, 0x60, 0x82, 0xFF);
+		Color corner_col = retro_flight
+				? BUILD_COLOR_RGBA (0xFF, 0xC8, 0x48, 0xFF)
+				: BUILD_COLOR_RGBA (0x50, 0xC4, 0xE8, 0xFF);
+
+		SetContextForeGroundColor (frame_col);
+		drawViewportLine (x0, y0, x1, y0, thin);
+		drawViewportLine (x0, y1, x1, y1, thin);
+		drawViewportLine (x0, y0, x0, y1, thin);
+		drawViewportLine (x1, y0, x1, y1, thin);
+
+		SetContextForeGroundColor (corner_col);
+		drawViewportLine (x0, y0, x0 + arm, y0, med);
+		drawViewportLine (x0, y0, x0, y0 + arm, med);
+		drawViewportLine (x1, y0, x1 - arm, y0, med);
+		drawViewportLine (x1, y0, x1, y0 + arm, med);
+		drawViewportLine (x0, y1, x0 + arm, y1, med);
+		drawViewportLine (x0, y1, x0, y1 - arm, med);
+		drawViewportLine (x1, y1, x1 - arm, y1, med);
+		drawViewportLine (x1, y1, x1, y1 - arm, med);
+	}
+}
+
 static int
 pickBridgeBodyAtScreenPos (int mx, int my)
 {
-	BRIDGE_CAM bc;
+	BRIDGE_CAM bc, cam;
+	RECT rv;
 	int i, best = ORBITAL_TARGET_NONE;
 	double best_d = (double)RES_SCALE (20);
+	double px_in = (double)mx;
+	double py_in = (double)my;
 
 	setupBridgeCamera (&bc);
+	getBridgeRearViewRect (&rv);
+	if (!OrbitalView.full_map_open
+			&& mx >= rv.corner.x && mx < rv.corner.x + rv.extent.width
+			&& my >= rv.corner.y && my < rv.corner.y + rv.extent.height)
+	{
+		setupBridgeRearCamera (&cam, &bc,
+				(int)rv.extent.width, (int)rv.extent.height);
+		px_in = (double)(mx - rv.corner.x);
+		py_in = (double)(my - rv.corner.y);
+		best_d = (double)RES_SCALE (16);
+	}
+	else
+	{
+		cam = bc;
+	}
+
 	for (i = 0; i < OrbitalSys.num_bodies; ++i)
 	{
 		double sx, sy, pz, sr, hit_r, d;
-		if (!bridgeProjectWorld (&bc, OrbitalSys.bodies[i].x,
+		if (!bridgeProjectWorld (&cam, OrbitalSys.bodies[i].x,
 				OrbitalSys.bodies[i].y, 0.0, &sx, &sy, &pz))
 			continue;
-		sr = (OrbitalSys.bodies[i].surf_radius / pz) * bc.focal;
+		sr = (OrbitalSys.bodies[i].surf_radius / pz) * cam.focal;
 		hit_r = (sr > (double)RES_SCALE (14)) ? sr : (double)RES_SCALE (14);
-		d = hypot ((double)mx - sx, (double)my - sy);
+		d = hypot (px_in - sx, py_in - sy);
 		if (d <= hit_r && d < best_d)
 		{
 			best_d = d;
@@ -4352,6 +4638,8 @@ OrbitalView_DrawFrame (void)
 		drawBridgeStarfield (&bc);
 		drawBridgeWorldAndPaths (&bc);
 		drawBridgeCanopyHud (&bc);
+		if (!OrbitalView.full_map_open)
+			drawBridgeRearView (&bc);
 		drawMinimap ();
 		drawHud ();
 	}
