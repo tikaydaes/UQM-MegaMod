@@ -1449,7 +1449,7 @@ SetDefaults (void)
 static void
 PropagateResults (void)
 {
-	GLOBALOPTS opts;
+	GLOBALOPTS opts = { 0 };
 
 	opts.screenResolution = choices[CHOICE_GRAPHICS     ].selected;
 	opts.driver =           choices[CHOICE_FRBUFFER     ].selected;
@@ -1491,6 +1491,7 @@ PropagateResults (void)
 	opts.mainMenuMusic =    choices[CHOICE_MMENUMUSIC   ].selected;
 	opts.nebulae =          choices[CHOICE_NEBULAE      ].selected;
 	opts.orbitingPlanets =  choices[CHOICE_ORBPLANETS   ].selected;
+	opts.orbitalMechanics = optOrbitalMechanics;
 	opts.texturedPlanets =  choices[CHOICE_TEXPLANETS   ].selected;
 	opts.dateType =         choices[CHOICE_DATESTRING   ].selected;
 	opts.infiniteFuel =     choices[CHOICE_CHINFFUEL    ].selected;
